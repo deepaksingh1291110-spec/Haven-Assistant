@@ -23,6 +23,7 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var notifications: Button
     private lateinit var battery: Button
+    private lateinit var listenerAccess: Button
     private lateinit var log: TextView
     private val handler = Handler(Looper.getMainLooper())
 
@@ -50,6 +51,7 @@ class MainActivity : Activity() {
             text("In App info, open Battery usage and allow background activity and auto launch. " +
                 "Names differ between Realme versions.", 14f)
         )
+        listenerAccess = button(column) { openNotificationAccessSettings() }
 
         column.addView(text("\nRecent log", 18f))
         log = text("", 12f)
@@ -107,6 +109,8 @@ class MainActivity : Activity() {
         notifications.text = "1. Notifications: " + if (notify) "allowed" else "tap to allow"
         val exempt = getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
         battery.text = "2. Battery limit: " + if (exempt) "removed" else "tap to remove"
+        val listenerAllowed = HavenNotificationListener.isPermissionGranted(this)
+        listenerAccess.text = "4. Message access: " + if (listenerAllowed) "allowed" else "tap to allow"
         log.text = CommandLog.recent(this, 20).joinToString("\n").ifEmpty { "Nothing yet" }
     }
 
@@ -134,6 +138,10 @@ class MainActivity : Activity() {
             Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                 .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
         )
+    }
+
+    private fun openNotificationAccessSettings() {
+        startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
     }
 
     private fun openAppInfo() {

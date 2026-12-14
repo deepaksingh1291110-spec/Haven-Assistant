@@ -29,7 +29,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import kotlin.math.max
 
-// Main chat interface opened after "Start Haven Assistant". Currently runs in UI preview mode without a model engine.
+// Main chat interface wired to ToolEngine (rules layer + DeviceTools + HavenNotificationListener).
 class ChatActivity : Activity() {
 
     private val screenColor = Color.rgb(10, 10, 10)
@@ -93,6 +93,11 @@ class ChatActivity : Activity() {
         seedPreviewConversation()
     }
 
+    override fun onResume() {
+        super.onResume()
+        refreshStatusPill()
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (drawerOpen) {
@@ -100,6 +105,17 @@ class ChatActivity : Activity() {
         } else {
             @Suppress("DEPRECATION")
             super.onBackPressed()
+        }
+    }
+
+    private fun refreshStatusPill() {
+        val enabled = Prefs.isEnabled(this)
+        if (!enabled) {
+            statusPill.text = "Assistant off \u2022 Tap sliders"
+            statusPill.setTextColor(softColor)
+        } else {
+            statusPill.text = "Rules engine \u2022 Ready"
+            statusPill.setTextColor(greenColor)
         }
     }
 
@@ -185,7 +201,7 @@ class ChatActivity : Activity() {
         row.setPadding(dp(16), dp(2), dp(16), dp(8))
 
         statusPill = TextView(this).apply {
-            text = "No model \u2022 UI preview"
+            text = "Rules engine \u2022 Ready"
             textSize = 13.5f
             setTextColor(greenColor)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -249,9 +265,11 @@ class ChatActivity : Activity() {
     private fun seedPreviewConversation() {
         addUserBubble("What you can do")
         addAssistantCard(
-            thinking = "1. Analyze the user request:\nThe user is asking \"What you can do\".\n\n" +
-                "2. Check engine status:\nNo on-device model is loaded yet, so I'll show a preview response.",
-            answer = "Once an on-device model is connected, I'll think through your request here and answer privately on your phone."
+            ToolResult(
+                ok = true,
+                thinking = "1. Layer: rules (preview)\n2. Tools ready: flashlight, Wi-Fi/Bluetooth status & panels, volume, timer, open app, battery/storage, and WhatsApp/Telegram/Instagram messages.",
+                answer = "I can control your flashlight, volume, timers, open apps, check Wi-Fi/Bluetooth/internet status, and read or draft replies for WhatsApp, Telegram, and Instagram."
+            )
         )
     }
 
@@ -265,17 +283,9 @@ class ChatActivity : Activity() {
         }
 
         addUserBubble(text)
-        val (thinking, answer) = generatePreviewReply(text)
-        addAssistantCard(thinking, answer)
+        val result = ToolEngine.handleInput(this, text)
+        addAssistantCard(result)
         scrollToBottom()
-    }
-
-    // Single hook to replace once an on-device LLM engine is integrated.
-    private fun generatePreviewReply(prompt: String): Pair<String, String> {
-        val thinking = "1. Received prompt: \"$prompt\"\n" +
-            "2. Model engine is not connected yet (UI preview mode)."
-        val answer = "No on-device model is loaded yet. Connect an engine to generate real answers here."
-        return thinking to answer
     }
 
     private fun addUserBubble(text: String) {
@@ -295,7 +305,7 @@ class ChatActivity : Activity() {
         messagesColumn.addView(row, LinearLayout.LayoutParams(match, wrap))
     }
 
-    private fun addAssistantCard(thinking: String, answer: String) {
+    private fun addAssistantCard(result: ToolResult) {
         val maxW = (resources.displayMetrics.widthPixels * 0.88f).toInt()
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -325,7 +335,7 @@ class ChatActivity : Activity() {
         header.addView(chevron, LinearLayout.LayoutParams(dp(24), dp(24)))
 
         val thinkingBody = TextView(this).apply {
-            text = thinking
+            text = result.thinking
             textSize = 13.5f
             setTextColor(softColor)
             setLineSpacing(0f, 1.2f)
@@ -343,7 +353,7 @@ class ChatActivity : Activity() {
         card.addView(thinkingContainer, LinearLayout.LayoutParams(match, wrap))
 
         val answerView = TextView(this).apply {
-            text = answer
+            text = result.answer
             textSize = 15.5f
             setTextColor(titleColor)
             setLineSpacing(0f, 1.22f)
@@ -351,6 +361,48 @@ class ChatActivity : Activity() {
         val answerParams = LinearLayout.LayoutParams(match, wrap)
         answerParams.topMargin = dp(12)
         card.addView(answerView, answerParams)
+
+        // Phase 8 Draft Mode confirmation buttons for WhatsApp / Telegram / Instagram replies.
+        val draft = result.draftReply
+        if (draft != null) {
+            val actionsRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(12), 0, 0)
+            }
+
+            val sendBtn = TextView(this).apply {
+                text = "Send Reply"
+                textSize = 14f
+                setTextColor(Color.rgb(10, 14, 12))
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setPadding(dp(16), dp(9), dp(16), dp(9))
+                background = pillDrawable(greenColor, greenColor, dp(999))
+            }
+            val cancelBtn = TextView(this).apply {
+                text = "Cancel"
+                textSize = 14f
+                setTextColor(titleColor)
+                setPadding(dp(16), dp(9), dp(16), dp(9))
+                background = pillDrawable(Color.rgb(32, 32, 36), Color.rgb(62, 62, 68), dp(999))
+            }
+
+            sendBtn.setOnClickListener {
+                actionsRow.visibility = View.GONE
+                val sentResult = ToolEngine.executeConfirmedReply(this, draft)
+                addAssistantCard(sentResult)
+                scrollToBottom()
+            }
+            cancelBtn.setOnClickListener {
+                actionsRow.visibility = View.GONE
+                answerView.text = "Draft reply to ${draft.sender} cancelled."
+            }
+
+            val sendParams = LinearLayout.LayoutParams(wrap, wrap)
+            sendParams.rightMargin = dp(10)
+            actionsRow.addView(sendBtn, sendParams)
+            actionsRow.addView(cancelBtn, LinearLayout.LayoutParams(wrap, wrap))
+            card.addView(actionsRow, LinearLayout.LayoutParams(match, wrap))
+        }
 
         val cardParams = LinearLayout.LayoutParams(maxW, wrap)
         cardParams.bottomMargin = dp(16)
