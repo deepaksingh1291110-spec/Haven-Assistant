@@ -5,7 +5,10 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
@@ -33,15 +36,20 @@ class WelcomeActivity : Activity() {
         super.onCreate(savedInstanceState)
 
         // The header is added last so it sits on top of the centre column and its taps are not blocked.
+        val content = FrameLayout(this)
+        content.addView(buildCenter(), FrameLayout.LayoutParams(match, match))
+        content.addView(buildHeader(), FrameLayout.LayoutParams(match, wrap, Gravity.TOP))
+
+        // The wave lives outside the padded content so it can reach the real screen edges.
         val root = FrameLayout(this)
         root.setBackgroundColor(screenColor)
-        root.addView(buildCenter(), FrameLayout.LayoutParams(match, match))
-        root.addView(buildHeader(), FrameLayout.LayoutParams(match, wrap, Gravity.TOP))
+        root.addView(WaveView(this), FrameLayout.LayoutParams(match, match))
+        root.addView(content, FrameLayout.LayoutParams(match, match))
 
         // Same trick as MainActivity: Android 15 draws apps behind the system bars.
-        root.setOnApplyWindowInsetsListener { v, insets ->
+        root.setOnApplyWindowInsetsListener { _, insets ->
             val bars = insets.getInsets(WindowInsets.Type.systemBars())
-            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            content.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             insets
         }
         setContentView(root)
@@ -98,15 +106,22 @@ class WelcomeActivity : Activity() {
         subtitleParams.topMargin = dp(12)
         column.addView(subtitle, subtitleParams)
 
-        // The button view has its own 8dp glow margin, so 16dp here puts the pill edge at 24dp.
+        // The button view keeps an 18dp margin for its glow, so 6dp here puts the pill edge at 24dp.
         val start = GlowButton(this)
-        start.setOnClickListener { openMain() }
+        start.setOnClickListener { startAssistant() }
         val startParams = LinearLayout.LayoutParams(match, wrap)
-        startParams.topMargin = dp(20)
-        startParams.leftMargin = dp(16)
-        startParams.rightMargin = dp(16)
+        startParams.topMargin = dp(10)
+        startParams.leftMargin = dp(6)
+        startParams.rightMargin = dp(6)
         column.addView(start, startParams)
         return column
+    }
+
+    // Start means start: it saves the ON setting and runs the service, the same as the switch on MainActivity.
+    private fun startAssistant() {
+        Prefs.setEnabled(this, true)
+        AssistantService.start(this)
+        openMain()
     }
 
     // Closes this screen so Back from MainActivity leaves the app instead of returning here.
@@ -150,6 +165,48 @@ class WelcomeActivity : Activity() {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
+}
+
+// Faint curved hill in the bottom right corner, like the one in the original design.
+private class WaveView(context: Context) : View(context) {
+
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f * resources.displayMetrics.density
+    }
+    private val edge = Path()
+    private val hill = Path()
+
+    // The shape depends on the screen size, so it is rebuilt here; the left side fades in to avoid a hard start.
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        val wf = w.toFloat()
+        val hf = h.toFloat()
+
+        edge.reset()
+        edge.moveTo(wf * 0.28f, hf * 0.835f)
+        edge.cubicTo(wf * 0.50f, hf * 0.800f, wf * 0.74f, hf * 0.762f, wf, hf * 0.782f)
+
+        hill.set(edge)
+        hill.lineTo(wf, hf)
+        hill.lineTo(wf * 0.28f, hf)
+        hill.close()
+
+        fillPaint.shader = LinearGradient(
+            wf * 0.28f, 0f, wf * 0.80f, 0f,
+            Color.argb(0, 20, 20, 20), Color.argb(255, 20, 20, 20), Shader.TileMode.CLAMP
+        )
+        linePaint.shader = LinearGradient(
+            wf * 0.28f, 0f, wf * 0.80f, 0f,
+            Color.argb(0, 52, 52, 52), Color.argb(255, 52, 52, 52), Shader.TileMode.CLAMP
+        )
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        canvas.drawPath(hill, fillPaint)
+        canvas.drawPath(edge, linePaint)
+    }
 }
 
 // Three horizontal lines; drawn by hand so no icon file is needed.

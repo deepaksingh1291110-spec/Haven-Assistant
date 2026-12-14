@@ -12,7 +12,7 @@ import android.os.SystemClock
 import android.util.TypedValue
 import android.view.View
 
-// Dark pill button with a green light that travels around its edge.
+// Dark pill button with a green light that travels around its edge and glows onto the area around it.
 class GlowButton(context: Context) : View(context) {
 
     var label: String = "Start Haven Assistant"
@@ -26,8 +26,12 @@ class GlowButton(context: Context) : View(context) {
     private val loopMs = 3500L
     private val density = resources.displayMetrics.density
     private val buttonHeight = 56f * density
-    // Empty room around the pill so the glow is not cut off at the view edge.
-    private val margin = 8f * density
+    // Empty room around the pill so the wide glow is not cut off at the view edge.
+    private val margin = 18f * density
+
+    // Wider layers are fainter; stacked together they look like a soft blur without the cost of a real blur.
+    private val glowWidthsDp = floatArrayOf(8f, 14f, 22f, 32f)
+    private val glowAlphas = intArrayOf(40, 26, 15, 8)
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -91,12 +95,12 @@ class GlowButton(context: Context) : View(context) {
         postInvalidateOnAnimation()
     }
 
-    // A fading tail made of small slices, because a plain gradient would move unevenly on a wide button.
+    // The tail is cut into slices so it can fade out; each slice gets the glow layers, then the bright core.
     private fun drawTravelingLine(canvas: Canvas, progress: Float) {
         if (pathLength <= 0f) return
-        val tail = pathLength * 0.28f
+        val tail = pathLength * 0.30f
         val head = progress * pathLength
-        val slices = 20
+        val slices = 16
         val sliceLen = tail / slices
 
         for (i in 0 until slices) {
@@ -105,11 +109,17 @@ class GlowButton(context: Context) : View(context) {
             val p = slicePath(from, from + sliceLen)
 
             linePaint.color = green
-            linePaint.strokeWidth = 5f * density
-            linePaint.alpha = (strength * 45f).toInt()
+            for (g in glowWidthsDp.indices) {
+                linePaint.strokeWidth = glowWidthsDp[g] * density
+                linePaint.alpha = (strength * glowAlphas[g]).toInt()
+                canvas.drawPath(p, linePaint)
+            }
+
+            linePaint.strokeWidth = 3.5f * density
+            linePaint.alpha = (strength * 110f).toInt()
             canvas.drawPath(p, linePaint)
 
-            linePaint.strokeWidth = 1.6f * density
+            linePaint.strokeWidth = 1.8f * density
             linePaint.alpha = (strength * 255f).toInt()
             canvas.drawPath(p, linePaint)
         }
