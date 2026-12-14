@@ -1,0 +1,527 @@
+package com.haven.assistant
+
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.graphics.BlurMaskFilter
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RadialGradient
+import android.graphics.Shader
+import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
+import android.os.Bundle
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.PopupWindow
+import android.widget.ScrollView
+import android.widget.TextView
+import kotlin.math.max
+
+// Main chat interface opened after "Start Haven Assistant". Currently runs in UI preview mode without a model engine.
+class ChatActivity : Activity() {
+
+    private val screenColor = Color.rgb(10, 10, 10)
+    private val titleColor = Color.rgb(236, 236, 240)
+    private val softColor = Color.rgb(142, 142, 148)
+    private val greenColor = Color.rgb(110, 220, 140)
+    private val blueBubbleColor = Color.rgb(18, 100, 227)
+    private val cardColor = Color.rgb(24, 24, 26)
+    private val thinkingBoxColor = Color.rgb(17, 17, 19)
+    private val inputBarColor = Color.rgb(28, 28, 30)
+
+    private val match = ViewGroup.LayoutParams.MATCH_PARENT
+    private val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
+
+    private lateinit var messagesScroll: ScrollView
+    private lateinit var messagesColumn: LinearLayout
+    private lateinit var statusPill: TextView
+    private lateinit var inputField: EditText
+    private lateinit var sendButton: SendArrowButton
+    private var menuPopup: PopupWindow? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val content = LinearLayout(this)
+        content.orientation = LinearLayout.VERTICAL
+        content.addView(buildTopBar(), LinearLayout.LayoutParams(match, wrap))
+        content.addView(buildStatusRow(), LinearLayout.LayoutParams(match, wrap))
+
+        messagesColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(16))
+        }
+        messagesScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(messagesColumn, FrameLayout.LayoutParams(match, wrap))
+        }
+        content.addView(messagesScroll, LinearLayout.LayoutParams(match, 0, 1f))
+        content.addView(buildInputBar(), LinearLayout.LayoutParams(match, wrap))
+
+        val root = FrameLayout(this)
+        root.setBackgroundColor(screenColor)
+        root.addView(ChatWaveView(this), FrameLayout.LayoutParams(match, match))
+        root.addView(content, FrameLayout.LayoutParams(match, match))
+
+        root.setOnApplyWindowInsetsListener { _, insets ->
+            val bars = insets.getInsets(WindowInsets.Type.systemBars())
+            val ime = insets.getInsets(WindowInsets.Type.ime())
+            content.setPadding(bars.left, bars.top, bars.right, max(bars.bottom, ime.bottom))
+            insets
+        }
+        setContentView(root)
+
+        seedPreviewConversation()
+    }
+
+    override fun onPause() {
+        menuPopup?.dismiss()
+        super.onPause()
+    }
+
+    private fun buildTopBar(): View {
+        val bar = FrameLayout(this)
+        bar.setPadding(dp(10), dp(10), dp(10), dp(6))
+
+        val menu = ChatMenuIcon(this)
+        menu.setOnClickListener { showMenu(menu) }
+        bar.addView(menu, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.START or Gravity.CENTER_VERTICAL))
+
+        val title = TextView(this).apply {
+            text = "Haven Assistant"
+            textSize = 20f
+            setTextColor(titleColor)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            gravity = Gravity.CENTER
+        }
+        bar.addView(title, FrameLayout.LayoutParams(wrap, wrap, Gravity.CENTER))
+        return bar
+    }
+
+    private fun buildStatusRow(): View {
+        val row = FrameLayout(this)
+        row.setPadding(dp(16), dp(2), dp(16), dp(8))
+
+        statusPill = TextView(this).apply {
+            text = "No model \u2022 UI preview"
+            textSize = 13.5f
+            setTextColor(greenColor)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(dp(16), dp(6), dp(16), dp(6))
+            background = pillDrawable(Color.rgb(18, 18, 20), Color.rgb(62, 62, 68), dp(999))
+        }
+        row.addView(statusPill, FrameLayout.LayoutParams(wrap, wrap, Gravity.CENTER))
+        return row
+    }
+
+    private fun buildInputBar(): View {
+        val outer = FrameLayout(this)
+        outer.setPadding(dp(16), dp(6), dp(16), dp(12))
+
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = pillDrawable(inputBarColor, Color.rgb(46, 46, 52), dp(28))
+        }
+
+        val sliders = SlidersIcon(this)
+        sliders.setOnClickListener {
+            startActivity(Intent(this, MainActivity::class.java))
+        }
+        bar.addView(sliders, LinearLayout.LayoutParams(dp(40), dp(40)))
+
+        inputField = EditText(this).apply {
+            hint = "Message Haven..."
+            setHintTextColor(softColor)
+            setTextColor(titleColor)
+            textSize = 16f
+            background = null
+            maxLines = 4
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
+        bar.addView(inputField, LinearLayout.LayoutParams(0, wrap, 1f))
+
+        sendButton = SendArrowButton(this).apply {
+            isEnabled = false
+            setOnClickListener { sendCurrentMessage() }
+        }
+        inputField.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                val hasText = !s.isNullOrBlank()
+                sendButton.isEnabled = hasText
+                sendButton.setActive(hasText)
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+        bar.addView(sendButton, LinearLayout.LayoutParams(dp(40), dp(40)))
+
+        outer.addView(bar, FrameLayout.LayoutParams(match, wrap))
+        return outer
+    }
+
+    private fun seedPreviewConversation() {
+        addUserBubble("What you can do")
+        addAssistantCard(
+            thinking = "1. Analyze the user request:\nThe user is asking \"What you can do\".\n\n" +
+                "2. Check engine status:\nNo on-device model is loaded yet, so I'll show a preview response.",
+            answer = "Once an on-device model is connected, I'll think through your request here and answer privately on your phone."
+        )
+    }
+
+    private fun sendCurrentMessage() {
+        val text = inputField.text.toString().trim()
+        if (text.isEmpty()) return
+        inputField.setText("")
+
+        addUserBubble(text)
+        val (thinking, answer) = generatePreviewReply(text)
+        addAssistantCard(thinking, answer)
+        scrollToBottom()
+    }
+
+    // Single hook to replace once an on-device LLM engine is integrated.
+    private fun generatePreviewReply(prompt: String): Pair<String, String> {
+        val thinking = "1. Received prompt: \"$prompt\"\n" +
+            "2. Model engine is not connected yet (UI preview mode)."
+        val answer = "No on-device model is loaded yet. Connect an engine to generate real answers here."
+        return thinking to answer
+    }
+
+    private fun addUserBubble(text: String) {
+        val row = FrameLayout(this)
+        val maxW = (resources.displayMetrics.widthPixels * 0.78f).toInt()
+        val bubble = TextView(this).apply {
+            this.text = text
+            textSize = 15.5f
+            setTextColor(Color.WHITE)
+            maxWidth = maxW
+            setPadding(dp(18), dp(11), dp(18), dp(11))
+            background = pillDrawable(blueBubbleColor, blueBubbleColor, dp(22))
+        }
+        val params = FrameLayout.LayoutParams(wrap, wrap, Gravity.END)
+        params.bottomMargin = dp(14)
+        row.addView(bubble, params)
+        messagesColumn.addView(row, LinearLayout.LayoutParams(match, wrap))
+    }
+
+    private fun addAssistantCard(thinking: String, answer: String) {
+        val maxW = (resources.displayMetrics.widthPixels * 0.88f).toInt()
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = pillDrawable(cardColor, Color.rgb(38, 38, 42), dp(20))
+        }
+
+        // Collapsible thinking box.
+        val thinkingContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = pillDrawable(thinkingBoxColor, Color.rgb(42, 42, 48), dp(14))
+        }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val headerTitle = TextView(this).apply {
+            text = "Thinking process"
+            textSize = 14.5f
+            setTextColor(titleColor)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        val chevron = ChevronIcon(this, expanded = true)
+        header.addView(headerTitle, LinearLayout.LayoutParams(0, wrap, 1f))
+        header.addView(chevron, LinearLayout.LayoutParams(dp(24), dp(24)))
+
+        val thinkingBody = TextView(this).apply {
+            text = thinking
+            textSize = 13.5f
+            setTextColor(softColor)
+            setLineSpacing(0f, 1.2f)
+            setPadding(0, dp(8), 0, dp(2))
+        }
+
+        header.setOnClickListener {
+            val expand = thinkingBody.visibility != View.VISIBLE
+            thinkingBody.visibility = if (expand) View.VISIBLE else View.GONE
+            chevron.setExpanded(expand)
+        }
+
+        thinkingContainer.addView(header, LinearLayout.LayoutParams(match, wrap))
+        thinkingContainer.addView(thinkingBody, LinearLayout.LayoutParams(match, wrap))
+        card.addView(thinkingContainer, LinearLayout.LayoutParams(match, wrap))
+
+        val answerView = TextView(this).apply {
+            text = answer
+            textSize = 15.5f
+            setTextColor(titleColor)
+            setLineSpacing(0f, 1.22f)
+        }
+        val answerParams = LinearLayout.LayoutParams(match, wrap)
+        answerParams.topMargin = dp(12)
+        card.addView(answerView, answerParams)
+
+        val cardParams = LinearLayout.LayoutParams(maxW, wrap)
+        cardParams.bottomMargin = dp(16)
+        messagesColumn.addView(card, cardParams)
+    }
+
+    private fun scrollToBottom() {
+        messagesScroll.post { messagesScroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun showMenu(anchor: View) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = pillDrawable(Color.rgb(30, 30, 34), Color.rgb(62, 62, 68), dp(14))
+        }
+        box.addView(menuItem("Assistant settings") {
+            menuPopup?.dismiss()
+            startActivity(Intent(this, MainActivity::class.java))
+        })
+        box.addView(menuItem("Clear chat") {
+            menuPopup?.dismiss()
+            messagesColumn.removeAllViews()
+        })
+
+        val popup = PopupWindow(box, wrap, wrap, true)
+        popup.elevation = dp(8).toFloat()
+        popup.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        popup.showAsDropDown(anchor, 0, 0, Gravity.START)
+        menuPopup = popup
+    }
+
+    private fun menuItem(label: String, onClick: () -> Unit) = TextView(this).apply {
+        text = label
+        textSize = 15.5f
+        setTextColor(titleColor)
+        setPadding(dp(20), dp(13), dp(24), dp(13))
+        setOnClickListener { onClick() }
+    }
+
+    private fun pillDrawable(fill: Int, stroke: Int, radiusPx: Int) = GradientDrawable().apply {
+        setColor(fill)
+        cornerRadius = radiusPx.toFloat()
+        setStroke(dp(1), stroke)
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
+}
+
+// Smooth dithered hill in the bottom-right corner behind the chat.
+private class ChatWaveView(context: Context) : View(context) {
+
+    private val density = resources.displayMetrics.density
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG)
+    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.6f * density
+        maskFilter = BlurMaskFilter(1.2f * density, BlurMaskFilter.Blur.NORMAL)
+    }
+    private val edge = Path()
+    private val hill = Path()
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w <= 0 || h <= 0) return
+        val wf = w.toFloat()
+        val hf = h.toFloat()
+
+        edge.reset()
+        edge.moveTo(0f, hf * 0.89f)
+        edge.cubicTo(wf * 0.36f, hf * 0.855f, wf * 0.72f, hf * 0.768f, wf * 1.02f, hf * 0.786f)
+
+        hill.set(edge)
+        hill.lineTo(wf * 1.02f, hf)
+        hill.lineTo(0f, hf)
+        hill.close()
+
+        fillPaint.shader = RadialGradient(
+            wf * 0.84f, hf * 0.88f, wf * 0.85f,
+            intArrayOf(
+                Color.argb(255, 24, 24, 26),
+                Color.argb(150, 20, 20, 22),
+                Color.argb(40, 14, 14, 16),
+                Color.argb(0, 10, 10, 10)
+            ),
+            floatArrayOf(0f, 0.42f, 0.76f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        linePaint.shader = LinearGradient(
+            wf * 0.18f, 0f, wf, 0f,
+            intArrayOf(
+                Color.argb(0, 56, 56, 60),
+                Color.argb(185, 68, 68, 74),
+                Color.argb(120, 56, 56, 60)
+            ),
+            floatArrayOf(0f, 0.75f, 1f),
+            Shader.TileMode.CLAMP
+        )
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        canvas.drawPath(hill, fillPaint)
+        canvas.drawPath(edge, linePaint)
+    }
+}
+
+private class ChatMenuIcon(context: Context) : View(context) {
+    private val density = resources.displayMetrics.density
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        strokeWidth = 1.8f * density
+        strokeCap = Paint.Cap.ROUND
+    }
+
+    init {
+        isClickable = true
+        isFocusable = true
+        contentDescription = "Menu"
+    }
+
+    override fun setPressed(pressed: Boolean) {
+        super.setPressed(pressed)
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        paint.alpha = if (isPressed) 120 else 255
+        val cx = width / 2f
+        val cy = height / 2f
+        val half = 9.5f * density
+        val gap = 5.8f * density
+        for (i in -1..1) {
+            canvas.drawLine(cx - half, cy + i * gap, cx + half, cy + i * gap, paint)
+        }
+    }
+}
+
+private class ChevronIcon(context: Context, private var expanded: Boolean) : View(context) {
+    private val density = resources.displayMetrics.density
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(210, 210, 216)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.8f * density
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val path = Path()
+
+    fun setExpanded(isExpanded: Boolean) {
+        expanded = isExpanded
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val cx = width / 2f
+        val cy = height / 2f
+        val dx = 4.5f * density
+        val dy = 2.6f * density
+        path.reset()
+        if (expanded) {
+            path.moveTo(cx - dx, cy + dy)
+            path.lineTo(cx, cy - dy)
+            path.lineTo(cx + dx, cy + dy)
+        } else {
+            path.moveTo(cx - dx, cy - dy)
+            path.lineTo(cx, cy + dy)
+            path.lineTo(cx + dx, cy - dy)
+        }
+        canvas.drawPath(path, paint)
+    }
+}
+
+private class SlidersIcon(context: Context) : View(context) {
+    private val density = resources.displayMetrics.density
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(215, 215, 222)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.7f * density
+        strokeCap = Paint.Cap.ROUND
+    }
+
+    init {
+        isClickable = true
+        isFocusable = true
+        contentDescription = "Settings"
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val cx = width / 2f
+        val cy = height / 2f
+        val half = 8.5f * density
+        val gap = 5.5f * density
+        val knobH = 2.4f * density
+
+        val offsets = floatArrayOf(-3f * density, 3f * density, -1.5f * density)
+        for (i in -1..1) {
+            val y = cy + i * gap
+            val kx = cx + offsets[i + 1]
+            canvas.drawLine(cx - half, y, kx - 2.5f * density, y, paint)
+            canvas.drawLine(kx + 2.5f * density, y, cx + half, y, paint)
+            canvas.drawLine(kx, y - knobH, kx, y + knobH, paint)
+        }
+    }
+}
+
+private class SendArrowButton(context: Context) : View(context) {
+    private val density = resources.displayMetrics.density
+    private var active = false
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2f * density
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val path = Path()
+
+    init {
+        isClickable = true
+        isFocusable = true
+        contentDescription = "Send"
+    }
+
+    fun setActive(isActive: Boolean) {
+        active = isActive
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val cx = width / 2f
+        val cy = height / 2f
+        val r = (minOf(width, height) / 2f) - 2f * density
+
+        bgPaint.color = if (active) Color.rgb(18, 100, 227) else Color.rgb(44, 44, 48)
+        canvas.drawCircle(cx, cy, r, bgPaint)
+
+        arrowPaint.color = if (active) Color.WHITE else Color.rgb(142, 142, 148)
+        val stem = 5.5f * density
+        val head = 4.2f * density
+        path.reset()
+        path.moveTo(cx, cy + stem)
+        path.lineTo(cx, cy - stem)
+        path.moveTo(cx - head, cy - stem + head)
+        path.lineTo(cx, cy - stem)
+        path.lineTo(cx + head, cy - stem + head)
+        canvas.drawPath(path, arrowPaint)
+    }
+}

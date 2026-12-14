@@ -24,7 +24,13 @@ class GlowButton(context: Context) : View(context) {
             invalidate()
         }
 
-    private val green = Color.rgb(110, 220, 140)
+    // Allows WelcomeActivity to keep the glow hidden during the 2s intro and fade it in smoothly.
+    var glowAlpha: Float = 1f
+        set(value) {
+            field = value.coerceIn(0f, 1f)
+            invalidate()
+        }
+
     private val loopMs = 3500L
     private val density = resources.displayMetrics.density
     private val buttonHeight = 56f * density
@@ -122,15 +128,15 @@ class GlowButton(context: Context) : View(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
-        fillPaint.color = if (isPressed) Color.rgb(40, 40, 44) else Color.rgb(22, 22, 24)
+        fillPaint.color = if (isEnabled && isPressed) Color.rgb(40, 40, 44) else Color.rgb(22, 22, 24)
         canvas.drawPath(pillPath, fillPaint)
         canvas.drawPath(pillPath, borderPaint)
 
-        drawTravelingGlow(canvas, (SystemClock.uptimeMillis() % loopMs) / loopMs.toFloat())
+        if (glowAlpha > 0.01f) {
+            drawTravelingGlow(canvas, (SystemClock.uptimeMillis() % loopMs) / loopMs.toFloat())
+            postInvalidateOnAnimation()
+        }
         drawIconAndLabel(canvas)
-
-        // Keeps the light moving smoothly while the screen is visible.
-        postInvalidateOnAnimation()
     }
 
     private fun drawTravelingGlow(canvas: Canvas, progress: Float) {
@@ -138,17 +144,22 @@ class GlowButton(context: Context) : View(context) {
         shaderMatrix.setRotate(progress * 360f, pillRect.centerX(), pillRect.centerY())
         shader.setLocalMatrix(shaderMatrix)
 
-        outerGlowPaint.alpha = 95
+        outerGlowPaint.alpha = (95 * glowAlpha).toInt()
         canvas.drawPath(pillPath, outerGlowPaint)
 
-        midGlowPaint.alpha = 160
+        midGlowPaint.alpha = (160 * glowAlpha).toInt()
         canvas.drawPath(pillPath, midGlowPaint)
 
-        coreLinePaint.alpha = 255
+        coreLinePaint.alpha = (255 * glowAlpha).toInt()
         canvas.drawPath(pillPath, coreLinePaint)
     }
 
     private fun drawIconAndLabel(canvas: Canvas) {
+        val contentAlpha = if (isEnabled) 255 else 165
+        textPaint.alpha = contentAlpha
+        iconStrokePaint.alpha = contentAlpha
+        iconDotPaint.alpha = contentAlpha
+
         val iconW = 20f * density
         val iconH = 17f * density
         val gap = 10f * density

@@ -1,5 +1,6 @@
 package com.haven.assistant
 
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -15,6 +16,8 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -24,7 +27,7 @@ import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.TextView
 
-// First screen after the splash: robot, Start button and a small menu. Built in code like MainActivity.
+// Launcher screen: starts calm for 2s ("Starting Haven Assistant..."), then wakes up and routes to ChatActivity.
 class WelcomeActivity : Activity() {
 
     private val screenColor = Color.rgb(10, 10, 10)
@@ -33,6 +36,11 @@ class WelcomeActivity : Activity() {
     private val match = ViewGroup.LayoutParams.MATCH_PARENT
     private val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
     private var menuPopup: PopupWindow? = null
+
+    private lateinit var subtitleView: TextView
+    private lateinit var startButton: GlowButton
+    private val handler = Handler(Looper.getMainLooper())
+    private var glowAnimator: ValueAnimator? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -54,13 +62,39 @@ class WelcomeActivity : Activity() {
             content.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             insets
         }
+
+        // Smooth fade-in from the black Theme.Splash cold-start window.
+        root.alpha = 0f
         setContentView(root)
+        root.animate().alpha(1f).setDuration(220L).start()
+
+        scheduleWakeUp()
     }
 
     // A popup left open when the screen closes would leak its window.
     override fun onPause() {
         menuPopup?.dismiss()
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        glowAnimator?.cancel()
+        super.onDestroy()
+    }
+
+    private fun scheduleWakeUp() {
+        handler.postDelayed({
+            subtitleView.text = "100% on-device \u2022 Tap to start"
+            startButton.label = "Start Haven Assistant"
+            startButton.isEnabled = true
+
+            glowAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 450L
+                addUpdateListener { startButton.glowAlpha = it.animatedValue as Float }
+                start()
+            }
+        }, 2000L)
     }
 
     private fun buildHeader(): View {
@@ -104,35 +138,39 @@ class WelcomeActivity : Activity() {
         titleParams.topMargin = dp(20)
         column.addView(title, titleParams)
 
-        val subtitle = label("100% on-device \u2022 Tap to start", 15.5f, softColor)
-        subtitle.typeface = Typeface.DEFAULT
-        subtitle.gravity = Gravity.CENTER
+        subtitleView = label("100% on-device", 15.5f, softColor).apply {
+            typeface = Typeface.DEFAULT
+            gravity = Gravity.CENTER
+        }
         val subtitleParams = LinearLayout.LayoutParams(wrap, wrap)
         subtitleParams.topMargin = dp(12)
-        column.addView(subtitle, subtitleParams)
+        column.addView(subtitleView, subtitleParams)
 
-        // The button view keeps an 18dp margin for its glow, so 6dp here puts the pill edge at 24dp.
-        val start = GlowButton(this)
-        start.setOnClickListener { startAssistant() }
+        // Starts in calm 2s intro mode before becoming clickable with the traveling green glow.
+        startButton = GlowButton(this).apply {
+            label = "Starting Haven Assistant..."
+            isEnabled = false
+            glowAlpha = 0f
+            setOnClickListener { startAssistant() }
+        }
         val startParams = LinearLayout.LayoutParams(match, wrap)
         startParams.topMargin = dp(16)
         startParams.leftMargin = dp(6)
         startParams.rightMargin = dp(6)
-        column.addView(start, startParams)
+        column.addView(startButton, startParams)
         return column
     }
 
-    // Start means start: it saves the ON setting and runs the service, the same as the switch on MainActivity.
+    // Start means start: it saves the ON setting, starts the service, and opens ChatActivity.
     private fun startAssistant() {
         Prefs.setEnabled(this, true)
         AssistantService.start(this)
-        openMain()
+        startActivity(Intent(this, ChatActivity::class.java))
+        finish()
     }
 
-    // Closes this screen so Back from MainActivity leaves the app instead of returning here.
-    private fun openMain() {
+    private fun openSettings() {
         startActivity(Intent(this, MainActivity::class.java))
-        finish()
     }
 
     private fun showMenu(anchor: View) {
@@ -143,7 +181,7 @@ class WelcomeActivity : Activity() {
         item.setPadding(dp(20), dp(14), dp(20), dp(14))
         item.setOnClickListener {
             menuPopup?.dismiss()
-            openMain()
+            openSettings()
         }
 
         val box = LinearLayout(this)
