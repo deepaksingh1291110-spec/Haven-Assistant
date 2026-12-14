@@ -52,26 +52,41 @@ class ChatActivity : Activity() {
     private lateinit var drawer: SideMenuDrawer
 
     private var drawerOpen = false
-    private val recentTopics = mutableListOf<String>()
+    // Stores conversation-level history entries (what Haven received & sent), not individual command spam.
+    private val assistantHistory = mutableListOf<Pair<String, ToolResult>>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val content = LinearLayout(this)
-        content.orientation = LinearLayout.VERTICAL
-        content.addView(buildTopBar(), LinearLayout.LayoutParams(match, wrap))
-        content.addView(buildStatusRow(), LinearLayout.LayoutParams(match, wrap))
+        // Chat area + top header overlay so scrolled messages fade out smoothly behind the header & status pill.
+        val chatArea = FrameLayout(this)
 
         messagesColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(16))
+            clipToPadding = false
+            setPadding(dp(16), dp(108), dp(16), dp(16))
         }
         messagesScroll = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
             addView(messagesColumn, FrameLayout.LayoutParams(match, wrap))
         }
-        content.addView(messagesScroll, LinearLayout.LayoutParams(match, 0, 1f))
-        content.addView(buildInputBar(), LinearLayout.LayoutParams(match, wrap))
+        chatArea.addView(messagesScroll, FrameLayout.LayoutParams(match, match))
+
+        // Smooth top fade scrim (#0A0A0A -> transparent) over scrolling chat, behind header/status pill.
+        chatArea.addView(TopFadeScrim(this), FrameLayout.LayoutParams(match, dp(122), Gravity.TOP))
+
+        val headerStack = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(buildTopBar(), LinearLayout.LayoutParams(match, wrap))
+            addView(buildStatusRow(), LinearLayout.LayoutParams(match, wrap))
+        }
+        chatArea.addView(headerStack, FrameLayout.LayoutParams(match, wrap, Gravity.TOP))
+
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(chatArea, LinearLayout.LayoutParams(match, 0, 1f))
+            addView(buildInputBar(), LinearLayout.LayoutParams(match, wrap))
+        }
 
         drawer = buildDrawer()
 
@@ -122,15 +137,14 @@ class ChatActivity : Activity() {
     private fun buildDrawer(): SideMenuDrawer {
         return SideMenuDrawer(this).apply {
             visibility = View.GONE
+            setHistoryItems(emptyList())
             onClose = { closeDrawer() }
             onNewChat = {
                 messagesColumn.removeAllViews()
                 closeDrawer()
             }
             onSelectHavenHistory = {
-                if (messagesColumn.childCount == 0) {
-                    seedPreviewConversation()
-                }
+                showFullAssistantHistory()
                 closeDrawer()
             }
             onOpenSettings = {
@@ -138,17 +152,43 @@ class ChatActivity : Activity() {
                 startActivity(Intent(this@ChatActivity, MainActivity::class.java))
             }
             onClearCache = {
-                recentTopics.clear()
-                setHistoryItems(recentTopics)
+                assistantHistory.clear()
+                messagesColumn.removeAllViews()
             }
         }
+    }
+
+    private fun showFullAssistantHistory() {
+        messagesColumn.removeAllViews()
+        if (assistantHistory.isEmpty()) {
+            val savedLog = CommandLog.recent(this, 30)
+            val summary = if (savedLog.isEmpty()) {
+                "No assistant activity recorded yet."
+            } else {
+                savedLog.joinToString("\n")
+            }
+            addAssistantCard(
+                ToolResult(
+                    ok = true,
+                    thinking = "1. Source: Haven Assistant's history (CommandLog)\n2. Showing all received commands and actions.",
+                    answer = summary
+                )
+            )
+        } else {
+            for ((userText, result) in assistantHistory) {
+                addUserBubble(userText)
+                addAssistantCard(result)
+            }
+        }
+        scrollToBottom()
     }
 
     private fun openDrawer() {
         if (drawerOpen) return
         drawerOpen = true
         hideKeyboard()
-        drawer.setHistoryItems(recentTopics)
+        // Keep Recent free of individual messages; only show chat-level entries when added later.
+        drawer.setHistoryItems(emptyList())
         drawer.visibility = View.VISIBLE
         drawer.translationX = -resources.displayMetrics.widthPixels.toFloat()
         drawer.setShimmerActive(true)
@@ -278,12 +318,9 @@ class ChatActivity : Activity() {
         if (text.isEmpty()) return
         inputField.setText("")
 
-        if (!recentTopics.contains(text)) {
-            recentTopics.add(0, text)
-        }
-
         addUserBubble(text)
         val result = ToolEngine.handleInput(this, text)
+        assistantHistory.add(text to result)
         addAssistantCard(result)
         scrollToBottom()
     }
@@ -389,6 +426,7 @@ class ChatActivity : Activity() {
             sendBtn.setOnClickListener {
                 actionsRow.visibility = View.GONE
                 val sentResult = ToolEngine.executeConfirmedReply(this, draft)
+                assistantHistory.add("Confirm reply to ${draft.sender}" to sentResult)
                 addAssistantCard(sentResult)
                 scrollToBottom()
             }
@@ -420,6 +458,32 @@ class ChatActivity : Activity() {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
+}
+
+// Smooth dithered gradient at the top of the chat area so scrolled messages fade out gently behind the header.
+private class TopFadeScrim(context: Context) : View(context) {
+
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG)
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (h <= 0) return
+        paint.shader = LinearGradient(
+            0f, 0f, 0f, h.toFloat(),
+            intArrayOf(
+                Color.argb(255, 10, 10, 10),
+                Color.argb(235, 10, 10, 10),
+                Color.argb(145, 10, 10, 10),
+                Color.argb(0, 10, 10, 10)
+            ),
+            floatArrayOf(0f, 0.52f, 0.80f, 1f),
+            Shader.TileMode.CLAMP
+        )
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
+    }
 }
 
 // Smooth dithered hill in the bottom-right corner behind the chat.
