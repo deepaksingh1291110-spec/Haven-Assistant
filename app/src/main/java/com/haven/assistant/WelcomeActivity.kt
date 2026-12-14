@@ -3,11 +3,13 @@ package com.haven.assistant
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
@@ -26,7 +28,7 @@ import android.widget.TextView
 class WelcomeActivity : Activity() {
 
     private val screenColor = Color.rgb(10, 10, 10)
-    private val titleColor = Color.rgb(232, 232, 238)
+    private val titleColor = Color.rgb(236, 236, 240)
     private val softColor = Color.rgb(142, 142, 148)
     private val match = ViewGroup.LayoutParams.MATCH_PARENT
     private val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
@@ -65,14 +67,16 @@ class WelcomeActivity : Activity() {
         val row = LinearLayout(this)
         row.orientation = LinearLayout.HORIZONTAL
         row.gravity = Gravity.CENTER_VERTICAL
-        row.setPadding(dp(20), dp(12), dp(8), dp(12))
+        row.setPadding(dp(20), dp(14), dp(10), dp(12))
 
-        row.addView(RobotView(this, true), LinearLayout.LayoutParams(dp(52), wrap))
+        row.addView(RobotView(this, true), LinearLayout.LayoutParams(dp(46), wrap))
 
         val names = LinearLayout(this)
         names.orientation = LinearLayout.VERTICAL
-        names.addView(label("Haven", 22f, titleColor))
-        names.addView(label("Assistant", 15f, softColor))
+        names.addView(label("Haven", 20f, titleColor))
+        val sub = label("Assistant", 14f, softColor)
+        sub.typeface = Typeface.DEFAULT
+        names.addView(sub)
         val namesParams = LinearLayout.LayoutParams(0, wrap, 1f)
         namesParams.leftMargin = dp(12)
         row.addView(names, namesParams)
@@ -88,18 +92,19 @@ class WelcomeActivity : Activity() {
         column.orientation = LinearLayout.VERTICAL
         column.gravity = Gravity.CENTER
         // Top padding keeps the content clear of the header.
-        column.setPadding(0, dp(72), 0, dp(72))
+        column.setPadding(0, dp(64), 0, dp(72))
 
-        val robotWidth = (resources.displayMetrics.widthPixels * 0.66f).toInt()
+        val robotWidth = (resources.displayMetrics.widthPixels * 0.62f).toInt()
         column.addView(RobotView(this), LinearLayout.LayoutParams(robotWidth, wrap))
 
-        val title = label("Start Haven\nAssistant", 36f, titleColor)
+        val title = label("Start Haven\nAssistant", 34f, titleColor)
         title.gravity = Gravity.CENTER
+        title.setLineSpacing(0f, 0.94f)
         val titleParams = LinearLayout.LayoutParams(wrap, wrap)
-        titleParams.topMargin = dp(24)
+        titleParams.topMargin = dp(20)
         column.addView(title, titleParams)
 
-        val subtitle = label("100% on-device \u2022 Tap to start", 16f, softColor)
+        val subtitle = label("100% on-device \u2022 Tap to start", 15.5f, softColor)
         subtitle.typeface = Typeface.DEFAULT
         subtitle.gravity = Gravity.CENTER
         val subtitleParams = LinearLayout.LayoutParams(wrap, wrap)
@@ -110,7 +115,7 @@ class WelcomeActivity : Activity() {
         val start = GlowButton(this)
         start.setOnClickListener { startAssistant() }
         val startParams = LinearLayout.LayoutParams(match, wrap)
-        startParams.topMargin = dp(10)
+        startParams.topMargin = dp(16)
         startParams.leftMargin = dp(6)
         startParams.rightMargin = dp(6)
         column.addView(start, startParams)
@@ -167,39 +172,54 @@ class WelcomeActivity : Activity() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
 }
 
-// Faint curved hill in the bottom right corner, like the one in the original design.
+// Smooth dithered hill in the bottom-right corner, matching the atmospheric wave in the original design.
 private class WaveView(context: Context) : View(context) {
 
-    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val density = resources.displayMetrics.density
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG)
+    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 1.5f * resources.displayMetrics.density
+        strokeWidth = 1.6f * density
+        maskFilter = BlurMaskFilter(1.2f * density, BlurMaskFilter.Blur.NORMAL)
     }
     private val edge = Path()
     private val hill = Path()
 
-    // The shape depends on the screen size, so it is rebuilt here; the left side fades in to avoid a hard start.
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        if (w <= 0 || h <= 0) return
         val wf = w.toFloat()
         val hf = h.toFloat()
 
         edge.reset()
-        edge.moveTo(wf * 0.28f, hf * 0.835f)
-        edge.cubicTo(wf * 0.50f, hf * 0.800f, wf * 0.74f, hf * 0.762f, wf, hf * 0.782f)
+        edge.moveTo(0f, hf * 0.89f)
+        edge.cubicTo(wf * 0.36f, hf * 0.855f, wf * 0.72f, hf * 0.768f, wf * 1.02f, hf * 0.786f)
 
         hill.set(edge)
-        hill.lineTo(wf, hf)
-        hill.lineTo(wf * 0.28f, hf)
+        hill.lineTo(wf * 1.02f, hf)
+        hill.lineTo(0f, hf)
         hill.close()
 
-        fillPaint.shader = LinearGradient(
-            wf * 0.28f, 0f, wf * 0.80f, 0f,
-            Color.argb(0, 20, 20, 20), Color.argb(255, 20, 20, 20), Shader.TileMode.CLAMP
+        fillPaint.shader = RadialGradient(
+            wf * 0.84f, hf * 0.88f, wf * 0.85f,
+            intArrayOf(
+                Color.argb(255, 24, 24, 26),
+                Color.argb(150, 20, 20, 22),
+                Color.argb(40, 14, 14, 16),
+                Color.argb(0, 10, 10, 10)
+            ),
+            floatArrayOf(0f, 0.42f, 0.76f, 1f),
+            Shader.TileMode.CLAMP
         )
         linePaint.shader = LinearGradient(
-            wf * 0.28f, 0f, wf * 0.80f, 0f,
-            Color.argb(0, 52, 52, 52), Color.argb(255, 52, 52, 52), Shader.TileMode.CLAMP
+            wf * 0.18f, 0f, wf, 0f,
+            intArrayOf(
+                Color.argb(0, 56, 56, 60),
+                Color.argb(185, 68, 68, 74),
+                Color.argb(120, 56, 56, 60)
+            ),
+            floatArrayOf(0f, 0.75f, 1f),
+            Shader.TileMode.CLAMP
         )
     }
 
@@ -209,13 +229,13 @@ private class WaveView(context: Context) : View(context) {
     }
 }
 
-// Three horizontal lines; drawn by hand so no icon file is needed.
+// Three crisp horizontal lines; drawn by hand so no icon file is needed.
 private class MenuIcon(context: Context) : View(context) {
 
     private val density = resources.displayMetrics.density
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        strokeWidth = 2.5f * density
+        strokeWidth = 1.8f * density
         strokeCap = Paint.Cap.ROUND
     }
 
@@ -235,8 +255,8 @@ private class MenuIcon(context: Context) : View(context) {
         paint.alpha = if (isPressed) 120 else 255
         val cx = width / 2f
         val cy = height / 2f
-        val half = 11f * density
-        val gap = 7f * density
+        val half = 9.5f * density
+        val gap = 5.8f * density
         for (i in -1..1) {
             canvas.drawLine(cx - half, cy + i * gap, cx + half, cy + i * gap, paint)
         }
