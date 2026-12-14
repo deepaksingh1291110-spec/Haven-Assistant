@@ -12,7 +12,6 @@ import android.graphics.Path
 import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.graphics.Typeface
-import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.text.Editable
@@ -22,10 +21,10 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.PopupWindow
 import android.widget.ScrollView
 import android.widget.TextView
 import kotlin.math.max
@@ -50,7 +49,10 @@ class ChatActivity : Activity() {
     private lateinit var statusPill: TextView
     private lateinit var inputField: EditText
     private lateinit var sendButton: SendArrowButton
-    private var menuPopup: PopupWindow? = null
+    private lateinit var drawer: SideMenuDrawer
+
+    private var drawerOpen = false
+    private val recentTopics = mutableListOf<String>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -71,15 +73,19 @@ class ChatActivity : Activity() {
         content.addView(messagesScroll, LinearLayout.LayoutParams(match, 0, 1f))
         content.addView(buildInputBar(), LinearLayout.LayoutParams(match, wrap))
 
+        drawer = buildDrawer()
+
         val root = FrameLayout(this)
         root.setBackgroundColor(screenColor)
         root.addView(ChatWaveView(this), FrameLayout.LayoutParams(match, match))
         root.addView(content, FrameLayout.LayoutParams(match, match))
+        root.addView(drawer, FrameLayout.LayoutParams(match, match))
 
         root.setOnApplyWindowInsetsListener { _, insets ->
             val bars = insets.getInsets(WindowInsets.Type.systemBars())
             val ime = insets.getInsets(WindowInsets.Type.ime())
             content.setPadding(bars.left, bars.top, bars.right, max(bars.bottom, ime.bottom))
+            drawer.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             insets
         }
         setContentView(root)
@@ -87,9 +93,72 @@ class ChatActivity : Activity() {
         seedPreviewConversation()
     }
 
-    override fun onPause() {
-        menuPopup?.dismiss()
-        super.onPause()
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (drawerOpen) {
+            closeDrawer()
+        } else {
+            @Suppress("DEPRECATION")
+            super.onBackPressed()
+        }
+    }
+
+    private fun buildDrawer(): SideMenuDrawer {
+        return SideMenuDrawer(this).apply {
+            visibility = View.GONE
+            onClose = { closeDrawer() }
+            onNewChat = {
+                messagesColumn.removeAllViews()
+                closeDrawer()
+            }
+            onSelectHavenHistory = {
+                if (messagesColumn.childCount == 0) {
+                    seedPreviewConversation()
+                }
+                closeDrawer()
+            }
+            onOpenSettings = {
+                closeDrawer()
+                startActivity(Intent(this@ChatActivity, MainActivity::class.java))
+            }
+            onClearCache = {
+                recentTopics.clear()
+                setHistoryItems(recentTopics)
+            }
+        }
+    }
+
+    private fun openDrawer() {
+        if (drawerOpen) return
+        drawerOpen = true
+        hideKeyboard()
+        drawer.setHistoryItems(recentTopics)
+        drawer.visibility = View.VISIBLE
+        drawer.translationX = -resources.displayMetrics.widthPixels.toFloat()
+        drawer.setShimmerActive(true)
+        drawer.animate()
+            .translationX(0f)
+            .setDuration(240L)
+            .withEndAction(null)
+            .start()
+    }
+
+    private fun closeDrawer() {
+        if (!drawerOpen) return
+        drawerOpen = false
+        drawer.setShimmerActive(false)
+        drawer.animate()
+            .translationX(-resources.displayMetrics.widthPixels.toFloat())
+            .setDuration(210L)
+            .withEndAction {
+                if (!drawerOpen) drawer.visibility = View.GONE
+            }
+            .start()
+    }
+
+    private fun hideKeyboard() {
+        val imm = getSystemService(InputMethodManager::class.java)
+        imm?.hideSoftInputFromWindow(inputField.windowToken, 0)
     }
 
     private fun buildTopBar(): View {
@@ -97,7 +166,7 @@ class ChatActivity : Activity() {
         bar.setPadding(dp(10), dp(10), dp(10), dp(6))
 
         val menu = ChatMenuIcon(this)
-        menu.setOnClickListener { showMenu(menu) }
+        menu.setOnClickListener { openDrawer() }
         bar.addView(menu, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.START or Gravity.CENTER_VERTICAL))
 
         val title = TextView(this).apply {
@@ -190,6 +259,10 @@ class ChatActivity : Activity() {
         val text = inputField.text.toString().trim()
         if (text.isEmpty()) return
         inputField.setText("")
+
+        if (!recentTopics.contains(text)) {
+            recentTopics.add(0, text)
+        }
 
         addUserBubble(text)
         val (thinking, answer) = generatePreviewReply(text)
@@ -286,35 +359,6 @@ class ChatActivity : Activity() {
 
     private fun scrollToBottom() {
         messagesScroll.post { messagesScroll.fullScroll(View.FOCUS_DOWN) }
-    }
-
-    private fun showMenu(anchor: View) {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = pillDrawable(Color.rgb(30, 30, 34), Color.rgb(62, 62, 68), dp(14))
-        }
-        box.addView(menuItem("Assistant settings") {
-            menuPopup?.dismiss()
-            startActivity(Intent(this, MainActivity::class.java))
-        })
-        box.addView(menuItem("Clear chat") {
-            menuPopup?.dismiss()
-            messagesColumn.removeAllViews()
-        })
-
-        val popup = PopupWindow(box, wrap, wrap, true)
-        popup.elevation = dp(8).toFloat()
-        popup.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-        popup.showAsDropDown(anchor, 0, 0, Gravity.START)
-        menuPopup = popup
-    }
-
-    private fun menuItem(label: String, onClick: () -> Unit) = TextView(this).apply {
-        text = label
-        textSize = 15.5f
-        setTextColor(titleColor)
-        setPadding(dp(20), dp(13), dp(24), dp(13))
-        setOnClickListener { onClick() }
     }
 
     private fun pillDrawable(fill: Int, stroke: Int, radiusPx: Int) = GradientDrawable().apply {
