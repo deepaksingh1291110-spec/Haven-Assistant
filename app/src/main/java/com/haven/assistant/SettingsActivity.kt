@@ -81,6 +81,7 @@ class SettingsActivity : Activity() {
     private lateinit var promptsContainer: LinearLayout
     private lateinit var tabViews: List<TextView>
 
+    private lateinit var modelSelectorText: TextView
     private lateinit var serviceSwitch: Switch
     private lateinit var messageAccessRow: TextView
     private lateinit var notifRow: TextView
@@ -231,15 +232,15 @@ class SettingsActivity : Activity() {
         topRow.addView(statusBadge, LinearLayout.LayoutParams(wrap, wrap))
         card.addView(topRow, LinearLayout.LayoutParams(match, wrap))
 
-        val selector = TextView(this).apply {
-            text = "gemma-4-E2B-it-gpu  (No engine yet)"
+        modelSelectorText = TextView(this).apply {
+            text = "No model selected (Tap Manage)"
             textSize = 14.5f
             setTextColor(titleColor)
             setPadding(dp(14), dp(12), dp(14), dp(12))
             background = pillDrawable(innerColor, borderColor, dp(14))
-            setOnClickListener { Toast.makeText(this@SettingsActivity, "Model picker will connect with engine", Toast.LENGTH_SHORT).show() }
+            setOnClickListener { startActivity(Intent(this@SettingsActivity, ModelManagementActivity::class.java)) }
         }
-        card.addView(selector, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(12) })
+        card.addView(modelSelectorText, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(12) })
 
         card.addView(label("LiteRT-LM backend", 14.5f, softColor).apply {
             setPadding(0, dp(14), 0, dp(8))
@@ -281,7 +282,7 @@ class SettingsActivity : Activity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setPadding(0, dp(13), 0, dp(13))
             background = pillDrawable(innerColor, borderColor, dp(999))
-            setOnClickListener { Toast.makeText(this@SettingsActivity, "Model manager coming with engine", Toast.LENGTH_SHORT).show() }
+            setOnClickListener { startActivity(Intent(this@SettingsActivity, ModelManagementActivity::class.java)) }
         }
         val loadBtn = TextView(this).apply {
             text = "\u25B6  Load model"
@@ -749,6 +750,12 @@ class SettingsActivity : Activity() {
     }
 
     private fun refreshToolStatuses() {
+        val selectedModel = prefs.getString(ModelManagementActivity.KEY_MAIN_MODEL, "").orEmpty()
+        modelSelectorText.text = if (selectedModel.isEmpty()) {
+            "No model selected (Tap Manage)"
+        } else {
+            selectedModel.substringBeforeLast('.')
+        }
         serviceSwitch.isChecked = Prefs.isEnabled(this)
         val msgOk = HavenNotificationListener.isPermissionGranted(this)
         messageAccessRow.text = "Message access: " + if (msgOk) "Allowed" else "Tap to allow"
