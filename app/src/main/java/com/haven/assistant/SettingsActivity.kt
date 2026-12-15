@@ -82,6 +82,7 @@ class SettingsActivity : Activity() {
     private lateinit var tabViews: List<TextView>
 
     private lateinit var modelSelectorText: TextView
+    private lateinit var loadModelBtn: TextView
     private lateinit var serviceSwitch: Switch
     private lateinit var messageAccessRow: TextView
     private lateinit var notifRow: TextView
@@ -178,6 +179,31 @@ class SettingsActivity : Activity() {
         finish()
     }
 
+    private fun triggerLoadModel() {
+        prefs.edit()
+            .putString("backend", backend)
+            .putInt("threads", threads)
+            .putInt("context_tokens", contextTokens)
+            .putBoolean("reasoning_thinking", reasoningThinking)
+            .putInt("max_reply_len", maxReplyLen)
+            .putBoolean("custom_params", customParams)
+            .putString("temp", tempVal)
+            .putString("top_k", topKVal)
+            .putString("top_p", topPVal)
+            .putString("seed", seedVal)
+            .putString("system_prompt", systemPrompt)
+            .putString("stop_sequence", stopSequence)
+            .apply()
+
+        loadModelBtn.isEnabled = false
+        loadModelBtn.text = "Loading..."
+        LocalLlmEngine.loadModel(this) { ok, msg ->
+            loadModelBtn.isEnabled = true
+            loadModelBtn.text = if (ok) "\u2713  Loaded (${LocalLlmEngine.loadedBackendName})" else "\u25B6  Load model"
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun buildTopBar(): View {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -247,7 +273,7 @@ class SettingsActivity : Activity() {
         })
 
         val backendRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val options = listOf("Auto", "GPU", "CPU")
+        val options = listOf("NPU", "Auto", "GPU", "CPU")
         val pills = mutableListOf<TextView>()
         for ((idx, opt) in options.withIndex()) {
             val pill = TextView(this).apply {
@@ -269,7 +295,7 @@ class SettingsActivity : Activity() {
         }
         card.addView(backendRow, LinearLayout.LayoutParams(match, wrap))
 
-        card.addView(label("Auto tries the GPU first and falls back to the CPU. Choose GPU for GPU-only .litertlm models.", 12.5f, softColor).apply {
+        card.addView(label("NPU runs on Hexagon HTP (needs NPU .litertlm + QNN libs). Auto tries GPU first, then CPU.", 12.5f, softColor).apply {
             setPadding(0, dp(10), 0, dp(12))
         })
 
@@ -284,7 +310,7 @@ class SettingsActivity : Activity() {
             background = pillDrawable(innerColor, borderColor, dp(999))
             setOnClickListener { startActivity(Intent(this@SettingsActivity, ModelManagementActivity::class.java)) }
         }
-        val loadBtn = TextView(this).apply {
+        loadModelBtn = TextView(this).apply {
             text = "\u25B6  Load model"
             textSize = 15f
             gravity = Gravity.CENTER
@@ -292,10 +318,10 @@ class SettingsActivity : Activity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setPadding(0, dp(13), 0, dp(13))
             background = pillDrawable(greenColor, greenColor, dp(999))
-            setOnClickListener { Toast.makeText(this@SettingsActivity, "Connect GGUF / LiteRT-LM engine to load", Toast.LENGTH_SHORT).show() }
+            setOnClickListener { triggerLoadModel() }
         }
         btnRow.addView(manageBtn, LinearLayout.LayoutParams(0, wrap, 1f).apply { rightMargin = dp(10) })
-        btnRow.addView(loadBtn, LinearLayout.LayoutParams(0, wrap, 1f))
+        btnRow.addView(loadModelBtn, LinearLayout.LayoutParams(0, wrap, 1f))
         card.addView(btnRow, LinearLayout.LayoutParams(match, wrap))
 
         card.addView(label("Unsaved edits are lost when you leave Settings.", 12f, softColor).apply {
@@ -755,6 +781,15 @@ class SettingsActivity : Activity() {
             "No model selected (Tap Manage)"
         } else {
             selectedModel.substringBeforeLast('.')
+        }
+        if (::loadModelBtn.isInitialized && loadModelBtn.isEnabled) {
+            loadModelBtn.text = if (LocalLlmEngine.state == LocalLlmEngine.State.READY &&
+                LocalLlmEngine.loadedModelName == selectedModel
+            ) {
+                "\u2713  Loaded (${LocalLlmEngine.loadedBackendName})"
+            } else {
+                "\u25B6  Load model"
+            }
         }
         serviceSwitch.isChecked = Prefs.isEnabled(this)
         val msgOk = HavenNotificationListener.isPermissionGranted(this)

@@ -27,6 +27,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import java.util.concurrent.Executors
 import kotlin.math.max
 
 // Main chat interface wired to ToolEngine and ChatStore (persistent sessions + separate Haven Assistant history).
@@ -54,6 +55,11 @@ class ChatActivity : Activity() {
     private var drawerOpen = false
     private var isAssistantMode = true
     private var currentSessionId: String? = null
+    private var isGenerating = false
+    private var generationStopped = false
+    private val toolExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "HavenToolWorker").apply { isDaemon = true }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -128,10 +134,18 @@ class ChatActivity : Activity() {
         if (!enabled) {
             statusPill.text = "Assistant off \u2022 Tap sliders"
             statusPill.setTextColor(softColor)
+        } else if (LocalLlmEngine.state == LocalLlmEngine.State.READY) {
+            statusPill.text = "${LocalLlmEngine.loadedModelName.substringBeforeLast('.')} \u2022 ${LocalLlmEngine.loadedBackendName}"
+            statusPill.setTextColor(greenColor)
         } else {
             statusPill.text = "Rules engine \u2022 Ready"
             statusPill.setTextColor(greenColor)
         }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        LocalLlmEngine.onTrimMemory(level)
     }
 
     private fun buildDrawer(): SideMenuDrawer {
@@ -304,14 +318,23 @@ class ChatActivity : Activity() {
 
         sendButton = SendArrowButton(this).apply {
             isEnabled = false
-            setOnClickListener { sendCurrentMessage() }
+            setOnClickListener {
+                if (isGenerating) {
+                    generationStopped = true
+                    LocalLlmEngine.stopGeneration()
+                } else {
+                    sendCurrentMessage()
+                }
+            }
         }
         inputField.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                val hasText = !s.isNullOrBlank()
-                sendButton.isEnabled = hasText
-                sendButton.setActive(hasText)
+                if (!isGenerating) {
+                    val hasText = !s.isNullOrBlank()
+                    sendButton.isEnabled = hasText
+                    sendButton.setActive(hasText)
+                }
             }
             override fun afterTextChanged(s: Editable?) {}
         })
@@ -334,26 +357,182 @@ class ChatActivity : Activity() {
 
     private fun sendCurrentMessage() {
         val text = inputField.text.toString().trim()
-        if (text.isEmpty()) return
+        if (text.isEmpty() || isGenerating) return
         inputField.setText("")
 
+        val historySnapshot = if (isAssistantMode) {
+            ChatStore.getAssistantHistory(this)
+        } else {
+            currentSessionId?.let { ChatStore.getSession(this, it)?.messages } ?: emptyList()
+        }
+
         addUserBubble(text)
-        val result = ToolEngine.handleInput(this, text)
-        addAssistantCard(result)
+        persistUserMessage(text)
         scrollToBottom()
 
-        // Persist clean user + final assistant text only (never thinking, never stopped/draft prompts).
-        if (isAssistantMode) {
-            ChatStore.appendAssistantHistory(this, "user", text)
-            if (result.draftReply == null) {
-                ChatStore.appendAssistantHistory(this, "assistant", result.answer)
-            }
-        } else {
-            currentSessionId = ChatStore.appendToSession(this, currentSessionId, "user", text)
-            if (result.draftReply == null) {
-                currentSessionId = ChatStore.appendToSession(this, currentSessionId, "assistant", result.answer)
+        isGenerating = true
+        generationStopped = false
+        sendButton.isEnabled = true
+        sendButton.setActive(true)
+        statusPill.text = "Thinking..."
+
+        toolExecutor.execute {
+            val result = ToolEngine.handleInput(this, text)
+            runOnUiThread {
+                if (!result.useChatFallback) {
+                    isGenerating = false
+                    updateSendButtonIdleState()
+                    refreshStatusPill()
+                    addAssistantCard(result)
+                    scrollToBottom()
+                    if (result.draftReply == null && result.answer.isNotBlank()) {
+                        persistAssistantMessage(result.answer)
+                    }
+                } else {
+                    startStreamingChatReply(text, historySnapshot, result.thinking)
+                }
             }
         }
+    }
+
+    private fun startStreamingChatReply(
+        prompt: String,
+        history: List<StoredMessage>,
+        initialThinking: String
+    ) {
+        val (thinkingView, answerView) = addStreamingAssistantCard(initialThinking)
+        scrollToBottom()
+
+        LocalLlmEngine.generateChatStream(
+            context = this,
+            userPrompt = prompt,
+            history = history,
+            listener = object : LocalLlmEngine.StreamListener {
+                override fun onThinking(fullThinking: String) {
+                    thinkingView.text = if (initialThinking.isNotEmpty()) {
+                        "$initialThinking\n\n$fullThinking"
+                    } else fullThinking
+                    scrollToBottom()
+                }
+
+                override fun onToken(fullAnswer: String) {
+                    answerView.text = fullAnswer
+                    scrollToBottom()
+                }
+
+                override fun onDone(finalThinking: String, finalAnswer: String) {
+                    isGenerating = false
+                    updateSendButtonIdleState()
+                    refreshStatusPill()
+                    if (finalThinking.isNotEmpty()) {
+                        thinkingView.text = if (initialThinking.isNotEmpty()) {
+                            "$initialThinking\n\n$finalThinking"
+                        } else finalThinking
+                    }
+                    if (generationStopped) {
+                        if (answerView.text.isNullOrBlank()) answerView.text = "(stopped)"
+                        // Never persist (stopped) replies in ChatStore.
+                    } else {
+                        val clean = finalAnswer.ifBlank { answerView.text.toString().trim() }
+                        if (clean.isNotEmpty()) {
+                            answerView.text = clean
+                            persistAssistantMessage(clean)
+                        }
+                    }
+                    scrollToBottom()
+                }
+
+                override fun onError(message: String) {
+                    isGenerating = false
+                    updateSendButtonIdleState()
+                    refreshStatusPill()
+                    answerView.text = "Model error: $message"
+                    scrollToBottom()
+                }
+            }
+        )
+    }
+
+    private fun updateSendButtonIdleState() {
+        val hasText = !inputField.text.isNullOrBlank()
+        sendButton.isEnabled = hasText
+        sendButton.setActive(hasText)
+    }
+
+    private fun persistUserMessage(text: String) {
+        if (isAssistantMode) {
+            ChatStore.appendAssistantHistory(this, "user", text)
+        } else {
+            currentSessionId = ChatStore.appendToSession(this, currentSessionId, "user", text)
+        }
+    }
+
+    private fun persistAssistantMessage(text: String) {
+        if (isAssistantMode) {
+            ChatStore.appendAssistantHistory(this, "assistant", text)
+        } else {
+            currentSessionId = ChatStore.appendToSession(this, currentSessionId, "assistant", text)
+        }
+    }
+
+    private fun addStreamingAssistantCard(initialThinking: String): Pair<TextView, TextView> {
+        val row = FrameLayout(this)
+        val maxW = (resources.displayMetrics.widthPixels * 0.88f).toInt()
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = pillDrawable(cardColor, Color.rgb(42, 42, 46), dp(20))
+        }
+
+        val thinkingBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = pillDrawable(thinkingBoxColor, Color.rgb(38, 38, 42), dp(14))
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val headerTitle = TextView(this).apply {
+            text = "Thinking process"
+            textSize = 14.5f
+            setTextColor(titleColor)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        val chevron = ChevronIcon(this, expanded = true)
+        header.addView(headerTitle, LinearLayout.LayoutParams(0, wrap, 1f))
+        header.addView(chevron, LinearLayout.LayoutParams(dp(24), dp(24)))
+
+        val thinkingBody = TextView(this).apply {
+            text = initialThinking
+            textSize = 13.5f
+            setTextColor(softColor)
+            setLineSpacing(0f, 1.2f)
+            setPadding(0, dp(8), 0, dp(2))
+        }
+        header.setOnClickListener {
+            val expand = thinkingBody.visibility != View.VISIBLE
+            thinkingBody.visibility = if (expand) View.VISIBLE else View.GONE
+            chevron.setExpanded(expand)
+        }
+        thinkingBox.addView(header, LinearLayout.LayoutParams(match, wrap))
+        thinkingBox.addView(thinkingBody, LinearLayout.LayoutParams(match, wrap))
+
+        val answerView = TextView(this).apply {
+            text = "..."
+            textSize = 15.5f
+            setTextColor(titleColor)
+            setLineSpacing(0f, 1.25f)
+            setPadding(dp(2), dp(12), dp(2), dp(2))
+        }
+
+        card.addView(thinkingBox, LinearLayout.LayoutParams(match, wrap))
+        card.addView(answerView, LinearLayout.LayoutParams(match, wrap))
+        val cardParams = LinearLayout.LayoutParams(maxW, wrap)
+        cardParams.bottomMargin = dp(16)
+        row.addView(card, cardParams)
+        messagesColumn.addView(row, LinearLayout.LayoutParams(match, wrap))
+        return thinkingBody to answerView
     }
 
     private fun addUserBubble(text: String) {

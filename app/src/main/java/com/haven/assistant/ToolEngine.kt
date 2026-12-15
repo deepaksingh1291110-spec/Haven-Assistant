@@ -1,6 +1,7 @@
 package com.haven.assistant
 
 import android.content.Context
+import org.json.JSONObject
 
 enum class SpeakerTier { OWNER, FRIEND, UNKNOWN }
 
@@ -21,7 +22,8 @@ data class ToolResult(
     val ok: Boolean,
     val thinking: String,
     val answer: String,
-    val draftReply: DraftReply? = null
+    val draftReply: DraftReply? = null,
+    val useChatFallback: Boolean = false
 )
 
 // Phase 4: Fast rules layer (if/else + patterns). Returns "unknown" when no rule matches so a model can take over later.
@@ -177,16 +179,56 @@ object SafetyGate {
 
 object ToolEngine {
 
+    private val validModelActions = setOf(
+        "flashlight", "get_status", "open_panel", "battery_storage",
+        "set_volume", "set_timer", "open_app", "get_messages", "reply_message"
+    )
+
+    private const val ROUTER_SYSTEM_PROMPT = """You are a strict JSON command router for an Android assistant.
+Return ONLY one JSON object, no markdown or extra text:
+{"action":"<action>","target":"<target>","params":{}}
+
+Valid actions:
+- flashlight: params {"on":"true"} or {"on":"false"}
+- get_status: check wifi/bluetooth/internet
+- open_panel: target "wifi" or "bluetooth"
+- battery_storage: battery and storage info
+- set_volume: params {"mode":"up|down|mute|percent","value":"0-100"}
+- set_timer: params {"seconds":"<int>"}
+- open_app: target "<app name>"
+- get_messages: target "whatsapp|telegram|instagram|"
+- reply_message: target "<sender>", params {"app":"","text":"<reply>"}
+- chat: if the user is asking a general question or chatting, not a phone command."""
+
     fun handleInput(context: Context, input: String, tier: SpeakerTier = SpeakerTier.OWNER): ToolResult {
-        val cmd = RulesRouter.parse(input)
+        val prefs = context.getSharedPreferences("haven_settings", Context.MODE_PRIVATE)
+        val rulesEnabled = prefs.getBoolean("rules_enabled", true)
+
+        var cmd = if (rulesEnabled) RulesRouter.parse(input) else Command("unknown", target = input)
 
         if (cmd.action == "unknown") {
-            CommandLog.add(context, input, cmd.layer, "unknown", "no_rule_match")
-            return ToolResult(
-                ok = false,
-                thinking = "1. Layer: ${cmd.layer}\n2. Result: No rule matched.\n3. Next: Ready to hand off to an on-device model once connected.",
-                answer = "I didn't recognize a built-in command for that yet. Once your GGUF or LiteRT-LM model is connected, it will handle open-ended requests here.\n\nTry: \"turn on flashlight\", \"is wifi on\", \"battery status\", \"open WhatsApp\", or \"check messages\"."
-            )
+            val selectedModel = prefs.getString(ModelManagementActivity.KEY_MAIN_MODEL, "").orEmpty()
+            if (selectedModel.endsWith(".litertlm", ignoreCase = true)) {
+                val routed = routeWithModel(context, input)
+                if (routed != null && routed.action in validModelActions) {
+                    cmd = routed
+                } else {
+                    CommandLog.add(context, input, "litert-lm", "chat", "stream_fallback")
+                    return ToolResult(
+                        ok = true,
+                        thinking = "1. Rules: no match.\n2. Router: handing off to $selectedModel.",
+                        answer = "",
+                        useChatFallback = true
+                    )
+                }
+            } else {
+                CommandLog.add(context, input, cmd.layer, "unknown", "no_rule_match")
+                return ToolResult(
+                    ok = false,
+                    thinking = "1. Layer: ${cmd.layer}\n2. Result: No rule matched.\n3. Next: Select a .litertlm model in Settings -> Manage.",
+                    answer = "I didn't recognize a built-in command for that yet. Select a .litertlm model in Settings -> Manage to handle open-ended requests.\n\nTry: \"turn on flashlight\", \"is wifi on\", \"battery status\", \"open WhatsApp\", or \"check messages\"."
+                )
+            }
         }
 
         val blockReason = SafetyGate.check(context, cmd, tier)
@@ -202,6 +244,38 @@ object ToolEngine {
         val result = dispatch(context, cmd)
         CommandLog.add(context, input, cmd.layer, cmd.action, if (result.ok) "ok" else "failed")
         return result
+    }
+
+    private fun routeWithModel(context: Context, input: String): Command? {
+        val raw = LocalLlmEngine.generateSingleTurnBlocking(
+            context = context,
+            systemInstruction = ROUTER_SYSTEM_PROMPT,
+            prompt = input,
+            timeoutSeconds = 30L
+        ) ?: return null
+
+        val start = raw.indexOf('{')
+        val end = raw.lastIndexOf('}')
+        if (start == -1 || end <= start) return null
+
+        return try {
+            val json = JSONObject(raw.substring(start, end + 1))
+            val action = json.optString("action", "").trim()
+            if (action.isEmpty() || action == "chat") return null
+            val target = json.optString("target", "").trim()
+            val paramsObj = json.optJSONObject("params")
+            val params = mutableMapOf<String, String>()
+            if (paramsObj != null) {
+                val keys = paramsObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    params[k] = paramsObj.optString(k, "")
+                }
+            }
+            Command(action = action, target = target, params = params, layer = "litert-lm")
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun executeConfirmedReply(context: Context, draft: DraftReply): ToolResult {
