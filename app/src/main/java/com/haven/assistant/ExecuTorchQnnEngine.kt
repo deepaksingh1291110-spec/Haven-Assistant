@@ -281,20 +281,14 @@ object ExecuTorchQnnEngine {
             }
 
             val candidate = LlmModule(modelFile.absolutePath, tokenizerFile.absolutePath, 0.3f)
-            val status = candidate.load()
-            if (status != 0) {
-                state = LocalLlmEngine.State.ERROR
-                statusText = "QNN load failed (code $status)"
-                false to statusText
-            } else {
-                module = candidate
-                activeSignature = sig
-                loadedModelName = modelName
-                state = LocalLlmEngine.State.READY
-                statusText = "Ready • $modelName (NPU)"
-                scheduleIdleUnload()
-                true to statusText
-            }
+            candidate.load()
+            module = candidate
+            activeSignature = sig
+            loadedModelName = modelName
+            state = LocalLlmEngine.State.READY
+            statusText = "Ready • $modelName (NPU)"
+            scheduleIdleUnload()
+            true to statusText
         } catch (e: Exception) {
             state = LocalLlmEngine.State.ERROR
             statusText = "QNN error: ${e.message ?: e.javaClass.simpleName}"
