@@ -1,6 +1,7 @@
 package com.haven.assistant
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
@@ -128,7 +129,8 @@ class SideMenuDrawer(context: Context) : FrameLayout(context) {
             onOpenSettings?.invoke()
         })
         content.addView(buildPreferenceRow(PrefIconType.MODEL, "Model management") {
-            toast("No model engine connected yet")
+            onClose?.invoke()
+            context.startActivity(Intent(context, ModelManagementActivity::class.java))
         })
         content.addView(buildPreferenceRow(PrefIconType.PRIVACY, "Privacy & local data") {
             toast("100% on-device • Local storage only")
