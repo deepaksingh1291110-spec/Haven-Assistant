@@ -30,12 +30,13 @@ import android.widget.Toast
 import kotlin.math.cos
 import kotlin.math.sin
 
-// Full-height side menu drawer styled to match Haven Assistant, with a permanent glowing "Haven Assistant's history" entry.
+// Full-height side menu drawer styled to match Haven Assistant, with permanent "Haven Assistant's history" and saved chat threads.
 class SideMenuDrawer(context: Context) : FrameLayout(context) {
 
     var onClose: (() -> Unit)? = null
     var onNewChat: (() -> Unit)? = null
     var onSelectHavenHistory: (() -> Unit)? = null
+    var onSelectSession: ((String) -> Unit)? = null
     var onOpenSettings: (() -> Unit)? = null
     var onClearCache: (() -> Unit)? = null
 
@@ -54,7 +55,8 @@ class SideMenuDrawer(context: Context) : FrameLayout(context) {
     private lateinit var shimmerHistoryTitle: GreenShimmerTextView
     private lateinit var historyListContainer: LinearLayout
     private lateinit var recentHeader: TextView
-    private var historyTitles: List<String> = emptyList()
+    private var sessionsList: List<ChatSession> = emptyList()
+    private var activeSessionId: String? = null
     private var searchQuery: String = ""
 
     init {
@@ -68,8 +70,9 @@ class SideMenuDrawer(context: Context) : FrameLayout(context) {
         shimmerHistoryTitle.setShimmerActive(active)
     }
 
-    fun setHistoryItems(items: List<String>) {
-        historyTitles = items
+    fun setSessions(sessions: List<ChatSession>, activeId: String? = null) {
+        sessionsList = sessions
+        activeSessionId = activeId
         renderHistoryItems()
     }
 
@@ -132,7 +135,7 @@ class SideMenuDrawer(context: Context) : FrameLayout(context) {
         })
         content.addView(buildPreferenceRow(PrefIconType.STORAGE, "Storage & cache") {
             onClearCache?.invoke()
-            toast("Temporary chat cleared")
+            toast("Saved chats cleared")
         })
         content.addView(buildPreferenceRow(PrefIconType.ABOUT, "About Haven") {
             toast("Haven Assistant • On-device")
@@ -234,23 +237,27 @@ class SideMenuDrawer(context: Context) : FrameLayout(context) {
     private fun renderHistoryItems() {
         historyListContainer.removeAllViews()
         val filtered = if (searchQuery.isEmpty()) {
-            historyTitles
+            sessionsList
         } else {
-            historyTitles.filter { it.contains(searchQuery, ignoreCase = true) }
+            sessionsList.filter { it.title.contains(searchQuery, ignoreCase = true) }
         }
 
         recentHeader.visibility = if (filtered.isEmpty()) View.GONE else View.VISIBLE
-        for (item in filtered) {
+        for (session in filtered) {
+            val isSelected = session.id == activeSessionId
             val row = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(8), dp(10), dp(8), dp(10))
-                setOnClickListener { onSelectHavenHistory?.invoke() }
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                if (isSelected) {
+                    background = pillDrawable(Color.rgb(24, 24, 28), Color.rgb(46, 46, 54), dp(12))
+                }
+                setOnClickListener { onSelectSession?.invoke(session.id) }
             }
             val dot = View(context).apply {
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
-                    setColor(Color.rgb(120, 148, 220))
+                    setColor(if (isSelected) greenColor else Color.rgb(120, 148, 220))
                 }
             }
             val dotParams = LinearLayout.LayoutParams(dp(7), dp(7))
@@ -258,7 +265,7 @@ class SideMenuDrawer(context: Context) : FrameLayout(context) {
             row.addView(dot, dotParams)
 
             val label = TextView(context).apply {
-                text = item
+                text = session.title
                 textSize = 15f
                 setTextColor(titleColor)
                 maxLines = 1

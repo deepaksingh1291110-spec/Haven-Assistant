@@ -29,7 +29,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import kotlin.math.max
 
-// Main chat interface wired to ToolEngine (rules layer + DeviceTools + HavenNotificationListener).
+// Main chat interface wired to ToolEngine and ChatStore (persistent sessions + separate Haven Assistant history).
 class ChatActivity : Activity() {
 
     private val screenColor = Color.rgb(10, 10, 10)
@@ -52,8 +52,8 @@ class ChatActivity : Activity() {
     private lateinit var drawer: SideMenuDrawer
 
     private var drawerOpen = false
-    // Stores conversation-level history entries (what Haven received & sent), not individual command spam.
-    private val assistantHistory = mutableListOf<Pair<String, ToolResult>>()
+    private var isAssistantMode = true
+    private var currentSessionId: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -105,7 +105,7 @@ class ChatActivity : Activity() {
         }
         setContentView(root)
 
-        seedPreviewConversation()
+        loadAssistantHistory()
     }
 
     override fun onResume() {
@@ -137,14 +137,19 @@ class ChatActivity : Activity() {
     private fun buildDrawer(): SideMenuDrawer {
         return SideMenuDrawer(this).apply {
             visibility = View.GONE
-            setHistoryItems(emptyList())
             onClose = { closeDrawer() }
             onNewChat = {
+                isAssistantMode = false
+                currentSessionId = null
                 messagesColumn.removeAllViews()
                 closeDrawer()
             }
             onSelectHavenHistory = {
-                showFullAssistantHistory()
+                loadAssistantHistory()
+                closeDrawer()
+            }
+            onSelectSession = { sessionId ->
+                loadSession(sessionId)
                 closeDrawer()
             }
             onOpenSettings = {
@@ -152,32 +157,47 @@ class ChatActivity : Activity() {
                 startActivity(Intent(this@ChatActivity, MainActivity::class.java))
             }
             onClearCache = {
-                assistantHistory.clear()
-                messagesColumn.removeAllViews()
+                ChatStore.clearSessions(this@ChatActivity)
+                if (!isAssistantMode) {
+                    currentSessionId = null
+                    messagesColumn.removeAllViews()
+                }
+                setSessions(emptyList(), null)
             }
         }
     }
 
-    private fun showFullAssistantHistory() {
+    private fun loadAssistantHistory() {
+        isAssistantMode = true
+        currentSessionId = null
         messagesColumn.removeAllViews()
-        if (assistantHistory.isEmpty()) {
-            val savedLog = CommandLog.recent(this, 30)
-            val summary = if (savedLog.isEmpty()) {
-                "No assistant activity recorded yet."
-            } else {
-                savedLog.joinToString("\n")
-            }
-            addAssistantCard(
-                ToolResult(
-                    ok = true,
-                    thinking = "1. Source: Haven Assistant's history (CommandLog)\n2. Showing all received commands and actions.",
-                    answer = summary
-                )
-            )
+
+        val saved = ChatStore.getAssistantHistory(this)
+        if (saved.isEmpty()) {
+            seedPreviewConversation()
         } else {
-            for ((userText, result) in assistantHistory) {
-                addUserBubble(userText)
-                addAssistantCard(result)
+            for (msg in saved) {
+                if (msg.role == "user") {
+                    addUserBubble(msg.text)
+                } else {
+                    addStoredAssistantBubble(msg.text)
+                }
+            }
+            scrollToBottom()
+        }
+    }
+
+    private fun loadSession(sessionId: String) {
+        val session = ChatStore.getSession(this, sessionId) ?: return
+        isAssistantMode = false
+        currentSessionId = session.id
+        messagesColumn.removeAllViews()
+
+        for (msg in session.messages) {
+            if (msg.role == "user") {
+                addUserBubble(msg.text)
+            } else {
+                addStoredAssistantBubble(msg.text)
             }
         }
         scrollToBottom()
@@ -187,8 +207,7 @@ class ChatActivity : Activity() {
         if (drawerOpen) return
         drawerOpen = true
         hideKeyboard()
-        // Keep Recent free of individual messages; only show chat-level entries when added later.
-        drawer.setHistoryItems(emptyList())
+        drawer.setSessions(ChatStore.listSessions(this), currentSessionId)
         drawer.visibility = View.VISIBLE
         drawer.translationX = -resources.displayMetrics.widthPixels.toFloat()
         drawer.setShimmerActive(true)
@@ -320,9 +339,21 @@ class ChatActivity : Activity() {
 
         addUserBubble(text)
         val result = ToolEngine.handleInput(this, text)
-        assistantHistory.add(text to result)
         addAssistantCard(result)
         scrollToBottom()
+
+        // Persist clean user + final assistant text only (never thinking, never stopped/draft prompts).
+        if (isAssistantMode) {
+            ChatStore.appendAssistantHistory(this, "user", text)
+            if (result.draftReply == null) {
+                ChatStore.appendAssistantHistory(this, "assistant", result.answer)
+            }
+        } else {
+            currentSessionId = ChatStore.appendToSession(this, currentSessionId, "user", text)
+            if (result.draftReply == null) {
+                currentSessionId = ChatStore.appendToSession(this, currentSessionId, "assistant", result.answer)
+            }
+        }
     }
 
     private fun addUserBubble(text: String) {
@@ -340,6 +371,26 @@ class ChatActivity : Activity() {
         params.bottomMargin = dp(14)
         row.addView(bubble, params)
         messagesColumn.addView(row, LinearLayout.LayoutParams(match, wrap))
+    }
+
+    // Stored messages omit the thinking box since thinking is not saved to disk.
+    private fun addStoredAssistantBubble(answer: String) {
+        val maxW = (resources.displayMetrics.widthPixels * 0.88f).toInt()
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = pillDrawable(cardColor, Color.rgb(38, 38, 42), dp(20))
+        }
+        val answerView = TextView(this).apply {
+            text = answer
+            textSize = 15.5f
+            setTextColor(titleColor)
+            setLineSpacing(0f, 1.22f)
+        }
+        card.addView(answerView, LinearLayout.LayoutParams(match, wrap))
+        val cardParams = LinearLayout.LayoutParams(maxW, wrap)
+        cardParams.bottomMargin = dp(16)
+        messagesColumn.addView(card, cardParams)
     }
 
     private fun addAssistantCard(result: ToolResult) {
@@ -426,7 +477,11 @@ class ChatActivity : Activity() {
             sendBtn.setOnClickListener {
                 actionsRow.visibility = View.GONE
                 val sentResult = ToolEngine.executeConfirmedReply(this, draft)
-                assistantHistory.add("Confirm reply to ${draft.sender}" to sentResult)
+                if (isAssistantMode) {
+                    ChatStore.appendAssistantHistory(this, "assistant", sentResult.answer)
+                } else {
+                    currentSessionId = ChatStore.appendToSession(this, currentSessionId, "assistant", sentResult.answer)
+                }
                 addAssistantCard(sentResult)
                 scrollToBottom()
             }
