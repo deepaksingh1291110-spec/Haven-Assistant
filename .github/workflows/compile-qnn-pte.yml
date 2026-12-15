@@ -49,10 +49,11 @@ jobs:
           echo "QNN_SDK_ROOT=$QNN_ROOT" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$QNN_ROOT/lib/x86_64-linux-clang:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
 
-      - name: Install ExecuTorch + Optimum ExecuTorch + Hugging Face Hub
+      - name: Install ExecuTorch 1.3.1 + pinned PyTorch 2.12.1 + Optimum ExecuTorch
         run: |
           pip install --upgrade pip
-          pip install "executorch==1.3.1" "optimum-executorch" "torchao" "huggingface_hub"
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu \
+            "torch==2.12.1" "torchao==0.17.0" "executorch==1.3.1" "optimum-executorch" "huggingface_hub"
 
       - name: Export & AOT-compile .pte for Hexagon HTP v73 (SM8550 / SM6650)
         run: |
