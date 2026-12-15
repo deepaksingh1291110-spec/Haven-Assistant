@@ -117,7 +117,7 @@ class SettingsActivity : Activity() {
         body.addView(computeContainer, LinearLayout.LayoutParams(match, wrap))
         body.addView(toolsContainer, LinearLayout.LayoutParams(match, wrap))
         body.addView(promptsContainer, LinearLayout.LayoutParams(match, wrap))
-        selectTab(0)
+        selectTab(intent.getIntExtra(EXTRA_TAB, 0).coerceIn(0, 2))
 
         val scroll = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
@@ -857,6 +857,9 @@ class SettingsActivity : Activity() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
 
     companion object {
+        const val EXTRA_TAB = "extra_tab"
+        const val TAB_TOOLS = 1
+
         private const val DEFAULT_SYSTEM_PROMPT =
             "You are Haven, a helpful assistant running on a mobile device.\n" +
                 "- For normal conversation or questions, reply in short, plain text.\n" +

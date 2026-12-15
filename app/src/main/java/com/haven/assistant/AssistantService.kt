@@ -44,8 +44,10 @@ class AssistantService : Service() {
         val channel = NotificationChannel(CHANNEL, "Assistant running", NotificationManager.IMPORTANCE_LOW)
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
 
+        val openIntent = Intent(this, SettingsActivity::class.java)
+            .putExtra(SettingsActivity.EXTRA_TAB, SettingsActivity.TAB_TOOLS)
         val open = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+            this, 0, openIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val stop = PendingIntent.getService(
             this, 1, Intent(this, AssistantService::class.java).setAction(ACTION_STOP),

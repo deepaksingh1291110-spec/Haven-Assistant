@@ -39,6 +39,7 @@ class WelcomeActivity : Activity() {
 
     private lateinit var subtitleView: TextView
     private lateinit var startButton: GlowButton
+    private lateinit var menuButton: MenuIcon
     private val handler = Handler(Looper.getMainLooper())
     private var glowAnimator: ValueAnimator? = null
 
@@ -88,6 +89,8 @@ class WelcomeActivity : Activity() {
             subtitleView.text = "100% on-device \u2022 Tap to start"
             startButton.label = "Start Haven Assistant"
             startButton.isEnabled = true
+            menuButton.isEnabled = true
+            menuButton.animate().alpha(1f).setDuration(300L).start()
 
             glowAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
                 duration = 450L
@@ -115,9 +118,12 @@ class WelcomeActivity : Activity() {
         namesParams.leftMargin = dp(12)
         row.addView(names, namesParams)
 
-        val menu = MenuIcon(this)
-        menu.setOnClickListener { showMenu(menu) }
-        row.addView(menu, LinearLayout.LayoutParams(dp(48), dp(48)))
+        menuButton = MenuIcon(this).apply {
+            alpha = 0f
+            isEnabled = false
+            setOnClickListener { showMenu(this) }
+        }
+        row.addView(menuButton, LinearLayout.LayoutParams(dp(48), dp(48)))
         return row
     }
 
@@ -170,7 +176,10 @@ class WelcomeActivity : Activity() {
     }
 
     private fun openSettings() {
-        startActivity(Intent(this, MainActivity::class.java))
+        startActivity(
+            Intent(this, SettingsActivity::class.java)
+                .putExtra(SettingsActivity.EXTRA_TAB, SettingsActivity.TAB_TOOLS)
+        )
     }
 
     private fun showMenu(anchor: View) {
