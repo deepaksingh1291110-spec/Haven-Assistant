@@ -53,4 +53,6 @@ kotlin {
 
 dependencies {
     implementation("com.google.ai.edge.litertlm:litertlm-android:0.18.1")
+    implementation("org.pytorch:executorch-android-qnn:1.3.1")
+    implementation("com.qualcomm.qti:qnn-runtime:2.37.0")
 }

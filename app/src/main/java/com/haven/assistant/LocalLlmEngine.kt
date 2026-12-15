@@ -60,11 +60,32 @@ object LocalLlmEngine {
     private val generationCancelled = AtomicBoolean(false)
     private val isGenerating = AtomicBoolean(false)
 
+    private fun isPteSelected(context: Context): Boolean {
+        val prefs = context.getSharedPreferences("haven_settings", Context.MODE_PRIVATE)
+        val name = prefs.getString(ModelManagementActivity.KEY_MAIN_MODEL, "").orEmpty()
+        return name.endsWith(".pte", ignoreCase = true)
+    }
+
     fun loadModel(
         context: Context,
         onComplete: ((ok: Boolean, message: String) -> Unit)? = null
     ) {
         val appCtx = context.applicationContext
+        if (isPteSelected(appCtx)) {
+            unloadLiteRtOnly()
+            state = State.LOADING
+            statusText = "Loading QNN NPU model..."
+            ExecuTorchQnnEngine.loadModel(appCtx) { ok, msg ->
+                state = ExecuTorchQnnEngine.state
+                statusText = msg
+                loadedModelName = ExecuTorchQnnEngine.loadedModelName
+                loadedBackendName = if (ok) "NPU" else ""
+                onComplete?.invoke(ok, msg)
+            }
+            return
+        }
+
+        ExecuTorchQnnEngine.unload()
         executor.execute {
             val result = loadInternal(appCtx)
             onComplete?.let { cb ->
@@ -80,6 +101,25 @@ object LocalLlmEngine {
         listener: StreamListener
     ) {
         val appCtx = context.applicationContext
+        if (isPteSelected(appCtx)) {
+            unloadLiteRtOnly()
+            ExecuTorchQnnEngine.generateChatStream(appCtx, userPrompt, history, object : StreamListener {
+                override fun onThinking(fullThinking: String) = listener.onThinking(fullThinking)
+                override fun onToken(fullAnswer: String) = listener.onToken(fullAnswer)
+                override fun onDone(finalThinking: String, finalAnswer: String) {
+                    state = ExecuTorchQnnEngine.state
+                    loadedModelName = ExecuTorchQnnEngine.loadedModelName
+                    loadedBackendName = if (state == State.READY) "NPU" else ""
+                    listener.onDone(finalThinking, finalAnswer)
+                }
+                override fun onError(message: String) {
+                    state = ExecuTorchQnnEngine.state
+                    listener.onError(message)
+                }
+            })
+            return
+        }
+
         generationCancelled.set(false)
         cancelIdleUnload()
 
@@ -203,6 +243,10 @@ object LocalLlmEngine {
         timeoutSeconds: Long = 45L
     ): String? {
         val appCtx = context.applicationContext
+        if (isPteSelected(appCtx)) {
+            return ExecuTorchQnnEngine.generateSingleTurnBlocking(appCtx, systemInstruction, prompt, timeoutSeconds)
+        }
+
         val latch = CountDownLatch(1)
         var result: String? = null
 
@@ -246,26 +290,35 @@ object LocalLlmEngine {
 
     fun stopGeneration() {
         generationCancelled.set(true)
+        ExecuTorchQnnEngine.stopGeneration()
     }
 
     fun unload() {
+        ExecuTorchQnnEngine.unload()
+        unloadLiteRtOnly()
+    }
+
+    private fun unloadLiteRtOnly() {
         cancelIdleUnload()
         generationCancelled.set(true)
         executor.execute {
             closeConversationSafely()
             closeEngineSafely()
-            state = State.UNLOADED
-            statusText = "Unloaded"
-            loadedModelName = ""
-            loadedBackendName = ""
+            if (ExecuTorchQnnEngine.state != State.READY) {
+                state = State.UNLOADED
+                statusText = "Unloaded"
+                loadedModelName = ""
+                loadedBackendName = ""
+            }
             activeSignature = ""
         }
     }
 
     fun onTrimMemory(level: Int) {
+        ExecuTorchQnnEngine.onTrimMemory(level)
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW && !isGenerating.get()) {
             Log.i(TAG, "Low memory trim ($level); unloading LiteRT-LM engine")
-            unload()
+            unloadLiteRtOnly()
         }
     }
 
@@ -287,7 +340,7 @@ object LocalLlmEngine {
 
         if (!modelFile.name.endsWith(".litertlm", ignoreCase = true)) {
             state = State.ERROR
-            statusText = "LiteRT-LM only supports .litertlm files right now"
+            statusText = "Unsupported format for LiteRT-LM: $modelName"
             return false to statusText
         }
 
@@ -340,7 +393,6 @@ object LocalLlmEngine {
             } catch (e: Exception) {
                 lastError = "$label failed: ${e.message ?: e.javaClass.simpleName}"
                 Log.w(TAG, lastError, e)
-                // Never close an engine whose initialize() threw if LiteRT-LM forbids it; drop reference cleanly
                 candidateEngine = null
             }
         }
@@ -405,7 +457,7 @@ object LocalLlmEngine {
         idleUnloadTask = scheduler.schedule({
             if (!isGenerating.get()) {
                 Log.i(TAG, "Idle timeout reached; unloading LiteRT-LM to free RAM")
-                unload()
+                unloadLiteRtOnly()
             }
         }, IDLE_UNLOAD_MINUTES, TimeUnit.MINUTES)
     }

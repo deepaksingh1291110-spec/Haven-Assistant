@@ -208,15 +208,18 @@ Valid actions:
 
         if (cmd.action == "unknown") {
             val selectedModel = prefs.getString(ModelManagementActivity.KEY_MAIN_MODEL, "").orEmpty()
-            if (selectedModel.endsWith(".litertlm", ignoreCase = true)) {
-                val routed = routeWithModel(context, input)
+            val supportedModel = selectedModel.endsWith(".litertlm", ignoreCase = true) ||
+                selectedModel.endsWith(".pte", ignoreCase = true)
+            if (supportedModel) {
+                val engineTag = if (selectedModel.endsWith(".pte", ignoreCase = true)) "qnn-npu" else "litert-lm"
+                val routed = routeWithModel(context, input, engineTag)
                 if (routed != null && routed.action in validModelActions) {
                     cmd = routed
                 } else {
-                    CommandLog.add(context, input, "litert-lm", "chat", "stream_fallback")
+                    CommandLog.add(context, input, engineTag, "chat", "stream_fallback")
                     return ToolResult(
                         ok = true,
-                        thinking = "1. Rules: no match.\n2. Router: handing off to $selectedModel.",
+                        thinking = "1. Rules: no match.\n2. Router: handing off to $selectedModel ($engineTag).",
                         answer = "",
                         useChatFallback = true
                     )
@@ -225,8 +228,8 @@ Valid actions:
                 CommandLog.add(context, input, cmd.layer, "unknown", "no_rule_match")
                 return ToolResult(
                     ok = false,
-                    thinking = "1. Layer: ${cmd.layer}\n2. Result: No rule matched.\n3. Next: Select a .litertlm model in Settings -> Manage.",
-                    answer = "I didn't recognize a built-in command for that yet. Select a .litertlm model in Settings -> Manage to handle open-ended requests.\n\nTry: \"turn on flashlight\", \"is wifi on\", \"battery status\", \"open WhatsApp\", or \"check messages\"."
+                    thinking = "1. Layer: ${cmd.layer}\n2. Result: No rule matched.\n3. Next: Select a .litertlm or .pte model in Settings -> Manage.",
+                    answer = "I didn't recognize a built-in command for that yet. Select a .litertlm or .pte model in Settings -> Manage to handle open-ended requests.\n\nTry: \"turn on flashlight\", \"is wifi on\", \"battery status\", \"open WhatsApp\", or \"check messages\"."
                 )
             }
         }
@@ -246,7 +249,7 @@ Valid actions:
         return result
     }
 
-    private fun routeWithModel(context: Context, input: String): Command? {
+    private fun routeWithModel(context: Context, input: String, engineTag: String): Command? {
         val raw = LocalLlmEngine.generateSingleTurnBlocking(
             context = context,
             systemInstruction = ROUTER_SYSTEM_PROMPT,
@@ -272,7 +275,7 @@ Valid actions:
                     params[k] = paramsObj.optString(k, "")
                 }
             }
-            Command(action = action, target = target, params = params, layer = "litert-lm")
+            Command(action = action, target = target, params = params, layer = engineTag)
         } catch (_: Exception) {
             null
         }

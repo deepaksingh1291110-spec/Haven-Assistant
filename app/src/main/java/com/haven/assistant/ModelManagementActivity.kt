@@ -183,8 +183,10 @@ class ModelManagementActivity : Activity() {
     private fun importModelUri(uri: Uri) {
         val rawName = resolveFileName(uri)
         val lower = rawName.lowercase(Locale.ROOT)
-        if (!lower.endsWith(".gguf") && !lower.endsWith(".litertlm")) {
-            Toast.makeText(this, "Only .gguf and .litertlm files are supported", Toast.LENGTH_LONG).show()
+        val isModel = lower.endsWith(".gguf") || lower.endsWith(".litertlm") || lower.endsWith(".pte")
+        val isTokenizer = lower.endsWith(".bin") || lower.endsWith(".json")
+        if (!isModel && !isTokenizer) {
+            Toast.makeText(this, "Supported: .litertlm, .pte, .gguf, and tokenizer .bin/.json", Toast.LENGTH_LONG).show()
             return
         }
 
@@ -216,7 +218,9 @@ class ModelManagementActivity : Activity() {
                 addModelBtn.text = "+   Add model"
                 addModelBtn.isEnabled = true
                 if (success) {
-                    if (prefs.getString(KEY_MAIN_MODEL, "").isNullOrEmpty()) {
+                    if (isTokenizer) {
+                        prefs.edit().putString(KEY_TOKENIZER, targetFile.name).apply()
+                    } else if (prefs.getString(KEY_MAIN_MODEL, "").isNullOrEmpty()) {
                         prefs.edit().putString(KEY_MAIN_MODEL, targetFile.name).apply()
                     }
                     Toast.makeText(this, "Added ${targetFile.nameWithoutExtension}", Toast.LENGTH_SHORT).show()
@@ -262,12 +266,12 @@ class ModelManagementActivity : Activity() {
         modelsContainer.removeAllViews()
         val files = modelsDir.listFiles { f ->
             val n = f.name.lowercase(Locale.ROOT)
-            f.isFile && (n.endsWith(".gguf") || n.endsWith(".litertlm"))
+            f.isFile && (n.endsWith(".gguf") || n.endsWith(".litertlm") || n.endsWith(".pte") || n.endsWith(".bin") || n.endsWith(".json"))
         }?.sortedBy { it.name.lowercase(Locale.ROOT) }.orEmpty()
 
         if (files.isEmpty()) {
             modelsContainer.addView(TextView(this).apply {
-                text = "No .gguf or .litertlm models added yet."
+                text = "No .litertlm, .pte, or .gguf models added yet."
                 textSize = 14f
                 setTextColor(softColor)
                 gravity = Gravity.CENTER
@@ -277,12 +281,16 @@ class ModelManagementActivity : Activity() {
         }
 
         val mainModel = prefs.getString(KEY_MAIN_MODEL, "")
+        val mainTok = prefs.getString(KEY_TOKENIZER, "")
         for (file in files) {
-            modelsContainer.addView(buildModelCard(file, file.name == mainModel))
+            val ext = file.extension.lowercase(Locale.ROOT)
+            val isTok = ext == "bin" || ext == "json"
+            val active = if (isTok) file.name == mainTok else file.name == mainModel
+            modelsContainer.addView(buildModelCard(file, active, isTok))
         }
     }
 
-    private fun buildModelCard(file: File, isMain: Boolean): View {
+    private fun buildModelCard(file: File, isMain: Boolean, isTokenizer: Boolean = false): View {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -298,7 +306,12 @@ class ModelManagementActivity : Activity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         })
 
-        val formatLabel = if (file.extension.equals("litertlm", ignoreCase = true)) "LiteRT-LM" else "GGUF"
+        val formatLabel = when (file.extension.lowercase(Locale.ROOT)) {
+            "litertlm" -> "LiteRT-LM"
+            "pte" -> "ExecuTorch NPU"
+            "bin", "json" -> "Tokenizer"
+            else -> "GGUF"
+        }
         info.addView(TextView(this).apply {
             text = "$formatLabel \u2022 ${formatSize(file.length())}"
             textSize = 13.5f
@@ -308,7 +321,7 @@ class ModelManagementActivity : Activity() {
 
         if (isMain) {
             info.addView(TextView(this).apply {
-                text = "Main \u2022 Not loaded"
+                text = if (isTokenizer) "Active Tokenizer" else "Main"
                 textSize = 13f
                 setTextColor(greenColor)
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -326,7 +339,7 @@ class ModelManagementActivity : Activity() {
         card.addView(info, LinearLayout.LayoutParams(0, wrap, 1f))
 
         val dotsBtn = ThreeDotsIcon(this).apply {
-            setOnClickListener { showCardMenu(this, file, isMain) }
+            setOnClickListener { showCardMenu(this, file, isMain, isTokenizer) }
         }
         card.addView(dotsBtn, LinearLayout.LayoutParams(dp(44), dp(44)))
 
@@ -335,16 +348,18 @@ class ModelManagementActivity : Activity() {
         }
     }
 
-    private fun showCardMenu(anchor: View, file: File, isMain: Boolean) {
+    private fun showCardMenu(anchor: View, file: File, isMain: Boolean, isTokenizer: Boolean = false) {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = pillDrawable(Color.rgb(30, 30, 34), Color.rgb(62, 62, 68), dp(14))
         }
 
         if (!isMain) {
-            box.addView(menuItem("Set as Main model", titleColor) {
+            val labelText = if (isTokenizer) "Set as Tokenizer" else "Set as Main model"
+            val prefKey = if (isTokenizer) KEY_TOKENIZER else KEY_MAIN_MODEL
+            box.addView(menuItem(labelText, titleColor) {
                 cardPopup?.dismiss()
-                prefs.edit().putString(KEY_MAIN_MODEL, file.name).apply()
+                prefs.edit().putString(prefKey, file.name).apply()
                 refreshModels()
             })
         }
@@ -355,7 +370,7 @@ class ModelManagementActivity : Activity() {
         box.addView(menuItem("Delete model", Color.rgb(242, 138, 132)) {
             cardPopup?.dismiss()
             if (file.delete()) {
-                if (isMain) prefs.edit().remove(KEY_MAIN_MODEL).apply()
+                if (isMain) prefs.edit().remove(if (isTokenizer) KEY_TOKENIZER else KEY_MAIN_MODEL).apply()
                 Toast.makeText(this, "Deleted ${file.nameWithoutExtension}", Toast.LENGTH_SHORT).show()
                 refreshModels()
             }
@@ -438,6 +453,7 @@ class ModelManagementActivity : Activity() {
     companion object {
         private const val REQ_PICK_MODEL = 401
         const val KEY_MAIN_MODEL = "main_model"
+        const val KEY_TOKENIZER = "main_tokenizer"
     }
 }
 
