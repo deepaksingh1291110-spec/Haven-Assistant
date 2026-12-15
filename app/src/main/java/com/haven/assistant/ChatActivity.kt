@@ -154,7 +154,7 @@ class ChatActivity : Activity() {
             }
             onOpenSettings = {
                 closeDrawer()
-                startActivity(Intent(this@ChatActivity, MainActivity::class.java))
+                startActivity(Intent(this@ChatActivity, SettingsActivity::class.java))
             }
             onClearCache = {
                 ChatStore.clearSessions(this@ChatActivity)
@@ -284,7 +284,7 @@ class ChatActivity : Activity() {
 
         val sliders = SlidersIcon(this)
         sliders.setOnClickListener {
-            startActivity(Intent(this, MainActivity::class.java))
+            startActivity(Intent(this, SettingsActivity::class.java))
         }
         bar.addView(sliders, LinearLayout.LayoutParams(dp(40), dp(40)))
 
