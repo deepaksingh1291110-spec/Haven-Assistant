@@ -496,9 +496,26 @@ class SettingsActivity : Activity() {
         val customLeft = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         customLeft.addView(label("Use my own values", 15f, titleColor))
         customLeft.addView(label("OFF uses the model's recommended values.", 12.5f, softColor))
+        val paramInputs = mutableListOf<Pair<View, EditText>>()
+        fun applyCustomEnabled(enabled: Boolean) {
+            paramInputs.forEach { (box, edit) ->
+                box.alpha = if (enabled) 1f else 0.45f
+                edit.isEnabled = enabled
+                edit.isFocusable = enabled
+                edit.isFocusableInTouchMode = enabled
+                if (!enabled && edit.hasFocus()) {
+                    edit.clearFocus()
+                    getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(edit.windowToken, 0)
+                }
+            }
+        }
+
         val customSwitch = Switch(this).apply {
             isChecked = customParams
-            setOnCheckedChangeListener { _, checked -> customParams = checked }
+            setOnCheckedChangeListener { _, checked ->
+                customParams = checked
+                applyCustomEnabled(checked)
+            }
         }
         customRow.addView(customLeft, LinearLayout.LayoutParams(0, wrap, 1f))
         customRow.addView(customSwitch, LinearLayout.LayoutParams(wrap, wrap))
@@ -508,18 +525,23 @@ class SettingsActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(12), 0, 0)
         }
-        gridRow1.addView(paramCell("Temp", tempVal) { tempVal = it }, LinearLayout.LayoutParams(0, wrap, 1f).apply { rightMargin = dp(8) })
-        gridRow1.addView(paramCell("Top-K", topKVal) { topKVal = it }, LinearLayout.LayoutParams(0, wrap, 1f).apply { rightMargin = dp(8) })
-        gridRow1.addView(paramCell("Top-P", topPVal) { topPVal = it }, LinearLayout.LayoutParams(0, wrap, 1f))
+        val tempCell = paramCell("Temp", tempVal) { tempVal = it }.also { paramInputs.add(it) }
+        val topKCell = paramCell("Top-K", topKVal) { topKVal = it }.also { paramInputs.add(it) }
+        val topPCell = paramCell("Top-P", topPVal) { topPVal = it }.also { paramInputs.add(it) }
+        gridRow1.addView(tempCell.first, LinearLayout.LayoutParams(0, wrap, 1f).apply { rightMargin = dp(8) })
+        gridRow1.addView(topKCell.first, LinearLayout.LayoutParams(0, wrap, 1f).apply { rightMargin = dp(8) })
+        gridRow1.addView(topPCell.first, LinearLayout.LayoutParams(0, wrap, 1f))
         inf.addView(gridRow1, LinearLayout.LayoutParams(match, wrap))
 
         val gridRow2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(8), 0, 0)
         }
-        gridRow2.addView(paramCell("Seed", seedVal) { seedVal = it }, LinearLayout.LayoutParams(0, wrap, 1f))
+        val seedCell = paramCell("Seed", seedVal) { seedVal = it }.also { paramInputs.add(it) }
+        gridRow2.addView(seedCell.first, LinearLayout.LayoutParams(0, wrap, 1f))
         gridRow2.addView(View(this), LinearLayout.LayoutParams(0, 0, 2f))
         inf.addView(gridRow2, LinearLayout.LayoutParams(match, wrap))
+        applyCustomEnabled(customParams)
 
         computeContainer.addView(inf, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(14) })
     }
@@ -742,7 +764,7 @@ class SettingsActivity : Activity() {
         batteryRow.setTextColor(if (batOk) greenColor else titleColor)
     }
 
-    private fun paramCell(name: String, initial: String, onChange: (String) -> Unit): View {
+    private fun paramCell(name: String, initial: String, onChange: (String) -> Unit): Pair<View, EditText> {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(10), dp(12), dp(10))
@@ -759,7 +781,7 @@ class SettingsActivity : Activity() {
             addTextChangedListener(simpleWatcher(onChange))
         }
         box.addView(edit, LinearLayout.LayoutParams(match, wrap))
-        return box
+        return box to edit
     }
 
     private fun toggleRow(title: String, desc: String, initial: Boolean, onToggle: (Boolean) -> Unit): View {
