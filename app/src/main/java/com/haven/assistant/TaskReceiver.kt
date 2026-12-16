@@ -1,0 +1,126 @@
+package com.haven.assistant
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+
+// Phase 6: Runs when a task alarm fires, or when Done / Snooze is tapped on its notification.
+class TaskReceiver : BroadcastReceiver() {
+
+    override fun onReceive(context: Context, intent: Intent) {
+        val taskId = intent.getStringExtra(TaskScheduler.EXTRA_TASK_ID) ?: return
+        val task = TaskStore.get(context, taskId)
+        if (task == null) {
+            TaskScheduler.cancel(context, taskId)
+            return
+        }
+        when (intent.action) {
+            TaskScheduler.ACTION_FIRE -> onFire(context, task)
+            ACTION_DONE -> onDone(context, task)
+            ACTION_SNOOZE -> onSnooze(context, task)
+        }
+    }
+
+    // The next alarm is set even when nothing is shown, so repeating tasks never stop repeating.
+    private fun onFire(context: Context, task: Task) {
+        if (task.done) return
+        val assistantOn = Prefs.isEnabled(context)
+        val once = task.repeat == TaskStore.REPEAT_NONE
+        val updated = task.copy(
+            snoozeUntilMillis = 0L,
+            done = if (assistantOn && once) true else task.done
+        )
+        TaskStore.save(context, updated)
+        TaskScheduler.schedule(context, updated)
+
+        if (!assistantOn) {
+            CommandLog.add(context, "", "scheduler", "reminder: ${task.title}", "skipped: assistant off")
+            return
+        }
+        val shown = showNotification(context, updated)
+        CommandLog.add(
+            context, "", "scheduler", "reminder: ${task.title}",
+            if (shown) "ok" else "failed: notifications off"
+        )
+    }
+
+    // For repeating tasks Done only dismisses this round; the next repeat stays scheduled.
+    private fun onDone(context: Context, task: Task) {
+        cancelNotification(context, task.id)
+        val updated = task.copy(
+            snoozeUntilMillis = 0L,
+            done = task.done || task.repeat == TaskStore.REPEAT_NONE
+        )
+        TaskStore.save(context, updated)
+        TaskScheduler.schedule(context, updated)
+        CommandLog.add(context, "", "scheduler", "done: ${task.title}", "ok")
+    }
+
+    // A one-off task was already marked done when it fired, so snooze must bring it back to life.
+    private fun onSnooze(context: Context, task: Task) {
+        cancelNotification(context, task.id)
+        val updated = task.copy(
+            done = false,
+            snoozeUntilMillis = System.currentTimeMillis() + SNOOZE_MS
+        )
+        TaskStore.save(context, updated)
+        TaskScheduler.schedule(context, updated)
+        CommandLog.add(context, "", "scheduler", "snoozed: ${task.title}", "ok")
+    }
+
+    private fun showNotification(context: Context, task: Task): Boolean {
+        val nm = context.getSystemService(NotificationManager::class.java)
+        if (!nm.areNotificationsEnabled()) return false
+
+        // High importance is what makes the reminder pop up with a sound.
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL, "Task reminders", NotificationManager.IMPORTANCE_HIGH)
+        )
+        val open = PendingIntent.getActivity(
+            context, 0, Intent(context, TasksActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = Notification.Builder(context, CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_popup_reminder)
+            .setContentTitle(task.title.ifBlank { "Reminder" })
+            .setContentText("Haven reminder")
+            .setCategory(Notification.CATEGORY_REMINDER)
+            .setAutoCancel(true)
+            .setContentIntent(open)
+            .addAction(Notification.Action.Builder(null, "Done", actionIntent(context, task.id, ACTION_DONE)).build())
+            .addAction(Notification.Action.Builder(null, "Snooze 10 min", actionIntent(context, task.id, ACTION_SNOOZE)).build())
+            .build()
+        nm.notify(notificationId(task.id), notification)
+        return true
+    }
+
+    private fun cancelNotification(context: Context, taskId: String) {
+        context.getSystemService(NotificationManager::class.java).cancel(notificationId(taskId))
+    }
+
+    // The action name in the intent keeps Done and Snooze as two separate buttons for the same task.
+    private fun actionIntent(context: Context, taskId: String, action: String): PendingIntent {
+        val intent = Intent(context, TaskReceiver::class.java)
+            .setAction(action)
+            .setData(Uri.parse("haven://task/$taskId"))
+            .putExtra(TaskScheduler.EXTRA_TASK_ID, taskId)
+        return PendingIntent.getBroadcast(
+            context, 0, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun notificationId(taskId: String): Int = taskId.hashCode()
+
+    companion object {
+        const val ACTION_DONE = "com.haven.assistant.TASK_DONE"
+        const val ACTION_SNOOZE = "com.haven.assistant.TASK_SNOOZE"
+        private const val CHANNEL = "task_reminders"
+        private const val SNOOZE_MS = 10 * 60 * 1000L
+    }
+}

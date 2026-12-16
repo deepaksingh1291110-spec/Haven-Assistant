@@ -86,6 +86,7 @@ class SettingsActivity : Activity() {
     private lateinit var messageAccessRow: TextView
     private lateinit var notifRow: TextView
     private lateinit var batteryRow: TextView
+    private lateinit var tasksRow: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -590,7 +591,10 @@ class SettingsActivity : Activity() {
         ) { draftModeEnabled = it })
         card.addView(thinDivider())
 
-        // 4. Permissions & device setup rows
+        // 4. Tasks shortcut and permissions & device setup rows
+        tasksRow = actionStatusRow("Tasks & reminders") {
+            startActivity(Intent(this@SettingsActivity, TasksActivity::class.java))
+        }
         messageAccessRow = actionStatusRow("Message access (WhatsApp / Telegram / Insta)") {
             startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
         }
@@ -609,6 +613,7 @@ class SettingsActivity : Activity() {
             startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
         }
 
+        card.addView(tasksRow)
         card.addView(messageAccessRow)
         card.addView(notifRow)
         card.addView(batteryRow)
@@ -769,6 +774,11 @@ class SettingsActivity : Activity() {
         val batOk = getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
         batteryRow.text = "Battery limit: " + if (batOk) "Removed" else "Tap to remove"
         batteryRow.setTextColor(if (batOk) greenColor else titleColor)
+
+        // Counts only tasks that still have a future alarm, so done and missed ones do not inflate it.
+        val activeTasks = TaskStore.all(this).count { TaskScheduler.nextTriggerMillis(it) != null }
+        tasksRow.text = "Tasks & reminders: $activeTasks active"
+        tasksRow.setTextColor(if (activeTasks > 0) greenColor else titleColor)
     }
 
     private fun paramCell(name: String, initial: String, onChange: (String) -> Unit): Pair<View, EditText> {

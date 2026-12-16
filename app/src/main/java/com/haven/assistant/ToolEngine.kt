@@ -1,6 +1,13 @@
 package com.haven.assistant
 
+import android.app.NotificationManager
 import android.content.Context
+import android.text.format.DateFormat
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import kotlin.math.roundToInt
 
 enum class SpeakerTier { OWNER, FRIEND, UNKNOWN }
 
@@ -42,6 +49,10 @@ object RulesRouter {
     fun parse(rawInput: String): Command {
         val text = rawInput.trim()
         val lower = text.lowercase()
+
+        // 0. Tasks first: reminder text can contain words like "battery" or "timer" that other rules would grab.
+        ReminderParser.parse(text)?.let { return it }
+        ReminderParser.listCommand(text)?.let { return it }
 
         // 1. Flashlight / Torch
         if (lower.contains("flashlight") || lower.contains("torch") ||
@@ -159,6 +170,151 @@ object RulesRouter {
     }
 }
 
+// Phase 6: Turns "remind me ..." sentences into an add_task command, or a task_help command when it cannot.
+object ReminderParser {
+
+    private val ic = RegexOption.IGNORE_CASE
+
+    private const val DAY =
+        "(?:mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)s?"
+    private const val MAX_IN_MINUTES = 7 * 24 * 60
+    private const val MAX_TITLE = 80
+
+    private val startRegex = Regex("""^\s*(?:please\s+)?(?:remind\s+me|set\s+(?:a\s+)?reminder)\b""", ic)
+    private val relativeRegex = Regex("""\bin\s+(\d{1,4})\s*(minutes?|mins?|hours?|hrs?)\b""", ic)
+    private val clockAtRegex = Regex("""\bat\s+(\d{1,2})(?::(\d{2}))?(?:\s*(am|pm))?\b""", ic)
+    private val clockMeridiemRegex = Regex("""\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b""", ic)
+    private val clockColonRegex = Regex("""\b(\d{1,2}):(\d{2})\b""", ic)
+    private val dailyRegex = Regex("""\b(?:every\s*day|daily|each\s+day)\b""", ic)
+    private val weeklyRegex = Regex("""\bevery\s+$DAY(?:\s*(?:,|and|&)\s*$DAY)*\b""", ic)
+    private val dayTokenRegex = Regex("""\b$DAY\b""", ic)
+    private val tomorrowRegex = Regex("""\btomorrow\b""", ic)
+    private val leadingFiller = Regex("""^(?:to|about|that|and|on|at)(?:\s+|$)""", ic)
+    private val trailingFiller = Regex("""(?:^|\s+)(?:to|about|that|and|on|at|in|for)$""", ic)
+    private val listRegex = Regex(
+        """^\s*(?:(?:show|list|check|see|view)\s+(?:me\s+)?(?:all\s+)?)?(?:my\s+)?(?:tasks|reminders)\s*[?.!]?\s*$""",
+        ic
+    )
+
+    // Calendar day numbers (Sunday = 1), matching what TaskStore saves.
+    private val dayCodes = mapOf("mon" to 2, "tue" to 3, "wed" to 4, "thu" to 5, "fri" to 6, "sat" to 7, "sun" to 1)
+
+    private class ClockMatch(val range: IntRange, val hour: Int, val minute: Int)
+
+    // Time words are cut out of the sentence first, and whatever is left becomes the reminder text.
+    fun parse(text: String): Command? {
+        val start = startRegex.find(text) ?: return null
+        val rest = text.substring(start.range.last + 1)
+
+        val removals = mutableListOf<IntRange>()
+        var repeat = TaskStore.REPEAT_NONE
+        var days = emptyList<Int>()
+
+        val weekly = weeklyRegex.find(rest)
+        val daily = if (weekly == null) dailyRegex.find(rest) else null
+        if (weekly != null) {
+            repeat = TaskStore.REPEAT_WEEKLY
+            days = dayTokenRegex.findAll(weekly.value)
+                .mapNotNull { dayCodes[it.value.take(3).lowercase()] }
+                .distinct().sorted().toList()
+            removals.add(weekly.range)
+        } else if (daily != null) {
+            repeat = TaskStore.REPEAT_DAILY
+            removals.add(daily.range)
+        }
+
+        var mode: String
+        var minutes = 0
+        var hour = 0
+        var minute = 0
+        val relative = relativeRegex.find(rest)
+        if (relative != null && repeat == TaskStore.REPEAT_NONE) {
+            val amount = relative.groupValues[1].toInt()
+            val isHours = relative.groupValues[2].lowercase().startsWith("h")
+            minutes = if (isHours) amount * 60 else amount
+            if (minutes < 1 || minutes > MAX_IN_MINUTES) {
+                return help("\"in\" works from 1 minute up to 7 days. For later, use a time like \"tomorrow at 9 am\".")
+            }
+            mode = "in"
+            removals.add(relative.range)
+        } else {
+            val clock = findClock(rest)
+                ?: return help("I could not read a time. Use \"in 10 minutes\" or \"at 9 pm\".")
+            mode = "clock"
+            hour = clock.hour
+            minute = clock.minute
+            removals.add(clock.range)
+        }
+
+        val tomorrowMatch = if (repeat == TaskStore.REPEAT_NONE && mode == "clock") tomorrowRegex.find(rest) else null
+        if (tomorrowMatch != null) removals.add(tomorrowMatch.range)
+
+        val title = cleanTitle(removeRanges(rest, removals))
+        if (title.isEmpty()) return help("What should I remind you about?")
+
+        return Command(
+            action = "add_task",
+            params = mapOf(
+                "title" to title,
+                "repeat" to repeat,
+                "mode" to mode,
+                "minutes" to minutes.toString(),
+                "hour" to hour.toString(),
+                "minute" to minute.toString(),
+                "days" to days.joinToString(","),
+                "tomorrow" to (tomorrowMatch != null).toString()
+            )
+        )
+    }
+
+    fun listCommand(text: String): Command? =
+        if (listRegex.matches(text.trim())) Command("list_tasks") else null
+
+    // Tries "at 9", then "9 pm", then "21:00", and skips impossible times like "at 25".
+    private fun findClock(text: String): ClockMatch? {
+        for (regex in listOf(clockAtRegex, clockMeridiemRegex, clockColonRegex)) {
+            val m = regex.find(text) ?: continue
+            val h = m.groupValues[1].toIntOrNull() ?: continue
+            val min = m.groupValues[2].ifEmpty { "0" }.toIntOrNull() ?: continue
+            val meridiem = if (m.groupValues.size > 3) m.groupValues[3].lowercase() else ""
+            val hour24 = when (meridiem) {
+                "am" -> if (h in 1..12) h % 12 else -1
+                "pm" -> if (h in 1..12) h % 12 + 12 else -1
+                else -> if (h in 0..23) h else -1
+            }
+            if (hour24 < 0 || min !in 0..59) continue
+            return ClockMatch(m.range, hour24, min)
+        }
+        return null
+    }
+
+    // Deletes from the end backwards so earlier positions stay valid; overlapping pieces are skipped.
+    private fun removeRanges(text: String, ranges: List<IntRange>): String {
+        val sb = StringBuilder(text)
+        var limit = Int.MAX_VALUE
+        for (r in ranges.sortedByDescending { it.first }) {
+            if (r.last >= limit) continue
+            sb.delete(r.first, r.last + 1)
+            limit = r.first
+        }
+        return sb.toString()
+    }
+
+    // Strips leftover glue words so "to study at" becomes just "study".
+    private fun cleanTitle(raw: String): String {
+        val edge = charArrayOf(' ', ',', '.', ';', ':', '-')
+        var t = raw.replace(Regex("""\s+"""), " ").trim(*edge)
+        while (true) {
+            val next = t.replace(leadingFiller, "").replace(trailingFiller, "").trim(*edge)
+            if (next == t) break
+            t = next
+        }
+        return t.take(MAX_TITLE)
+    }
+
+    private fun help(reason: String) = Command("task_help", target = reason)
+}
+
 // Phase 4: Post-decision safety & permission gate. Never inside the model.
 object SafetyGate {
     private val friendWhitelist = setOf("get_status", "battery_storage", "set_timer")
@@ -177,6 +333,16 @@ object SafetyGate {
 
 object ToolEngine {
 
+    private const val MAX_LISTED = 8
+    private const val TASK_HELP =
+        "Try:\n- remind me to drink water in 10 minutes\n- remind me to study at 9 pm\n" +
+            "- remind me every day at 7 am to exercise\n" +
+            "- remind me every Monday and Friday at 6 pm to go to the gym\n- show my tasks"
+
+    // Same day order as the Tasks screen: Monday first, with Calendar numbers (Sunday = 1).
+    private val dayOrder = listOf(2, 3, 4, 5, 6, 7, 1)
+    private val dayNames = mapOf(2 to "Mon", 3 to "Tue", 4 to "Wed", 5 to "Thu", 6 to "Fri", 7 to "Sat", 1 to "Sun")
+
     fun handleInput(context: Context, input: String, tier: SpeakerTier = SpeakerTier.OWNER): ToolResult {
         val cmd = RulesRouter.parse(input)
 
@@ -185,7 +351,7 @@ object ToolEngine {
             return ToolResult(
                 ok = false,
                 thinking = "1. Layer: ${cmd.layer}\n2. Result: No rule matched.\n3. Next: Ready to hand off to an on-device model once connected.",
-                answer = "I didn't recognize a built-in command for that yet. Once your GGUF or LiteRT-LM model is connected, it will handle open-ended requests here.\n\nTry: \"turn on flashlight\", \"is wifi on\", \"battery status\", \"open WhatsApp\", or \"check messages\"."
+                answer = "I didn't recognize a built-in command for that yet. Once your GGUF or LiteRT-LM model is connected, it will handle open-ended requests here.\n\nTry: \"turn on flashlight\", \"is wifi on\", \"battery status\", \"open WhatsApp\", \"check messages\", or \"remind me to study at 9 pm\"."
             )
         }
 
@@ -199,7 +365,7 @@ object ToolEngine {
             )
         }
 
-        val result = dispatch(context, cmd)
+        val result = dispatch(context, cmd, tier)
         CommandLog.add(context, input, cmd.layer, cmd.action, if (result.ok) "ok" else "failed")
         return result
     }
@@ -217,7 +383,7 @@ object ToolEngine {
         )
     }
 
-    private fun dispatch(context: Context, cmd: Command): ToolResult {
+    private fun dispatch(context: Context, cmd: Command, tier: SpeakerTier): ToolResult {
         val baseThinking = "1. Layer: ${cmd.layer}\n2. Action: ${cmd.action}" +
             if (cmd.target.isNotEmpty()) " (target: ${cmd.target})" else ""
 
@@ -279,7 +445,164 @@ object ToolEngine {
                     )
                 }
             }
+            "add_task" -> addTask(context, cmd, tier, baseThinking)
+            "list_tasks" -> listTasks(context, baseThinking)
+            "task_help" -> ToolResult(
+                ok = false,
+                thinking = "$baseThinking\n3. Could not read the reminder text or time.",
+                answer = "${cmd.target}\n\n$TASK_HELP"
+            )
             else -> ToolResult(false, baseThinking, "Unsupported action: ${cmd.action}")
         }
     }
+
+    // hour and minute are read back from the final time, so they always match onceAtMillis.
+    private fun addTask(context: Context, cmd: Command, tier: SpeakerTier, baseThinking: String): ToolResult {
+        val p = cmd.params
+        val repeat = p["repeat"] ?: TaskStore.REPEAT_NONE
+        val now = System.currentTimeMillis()
+        var hour = p["hour"]?.toIntOrNull() ?: 0
+        var minute = p["minute"]?.toIntOrNull() ?: 0
+        var onceAt = 0L
+
+        if (repeat == TaskStore.REPEAT_NONE) {
+            onceAt = if (p["mode"] == "in") {
+                now + (p["minutes"]?.toLongOrNull() ?: 0L) * 60_000L
+            } else {
+                clockToMillis(hour, minute, p["tomorrow"] == "true", now)
+            }
+            val cal = Calendar.getInstance().apply { timeInMillis = onceAt }
+            hour = cal.get(Calendar.HOUR_OF_DAY)
+            minute = cal.get(Calendar.MINUTE)
+        }
+
+        val task = Task(
+            id = TaskStore.newId(),
+            title = p["title"].orEmpty(),
+            hour = hour,
+            minute = minute,
+            repeat = repeat,
+            days = if (repeat == TaskStore.REPEAT_WEEKLY) {
+                p["days"].orEmpty().split(",").mapNotNull { it.toIntOrNull() }
+            } else {
+                emptyList()
+            },
+            onceAtMillis = onceAt,
+            createdBy = tier.name.lowercase(Locale.ROOT)
+        )
+        TaskStore.save(context, task)
+        val exact = TaskScheduler.schedule(context, task)
+
+        val notes = StringBuilder()
+        if (!exact) notes.append("\n\nNote: Android allowed only an approximate alarm, so it may be a little late.")
+        if (!context.getSystemService(NotificationManager::class.java).areNotificationsEnabled()) {
+            notes.append("\n\nNote: notifications are off for Haven, so the reminder cannot show.")
+        }
+        return ToolResult(
+            ok = true,
+            thinking = "$baseThinking\n3. Saved the task and set an alarm (exact: $exact).",
+            answer = "Okay, I will remind you: ${task.title}\n${repeatLine(context, task)} \u2022 ${statusLine(context, task, now)}$notes"
+        )
+    }
+
+    private fun listTasks(context: Context, baseThinking: String): ToolResult {
+        val now = System.currentTimeMillis()
+        val tasks = TaskStore.all(context).sortedWith(
+            compareBy<Task>(
+                { rank(it, now) },
+                { TaskScheduler.nextTriggerMillis(it, now) ?: it.createdAt }
+            )
+        )
+        if (tasks.isEmpty()) {
+            return ToolResult(
+                ok = true,
+                thinking = "$baseThinking\n3. Read tasks.json (empty).",
+                answer = "You have no tasks yet. Try: \"remind me to drink water in 10 minutes\"."
+            )
+        }
+        val shown = tasks.take(MAX_LISTED)
+        val lines = shown.mapIndexed { i, t ->
+            "${i + 1}. ${t.title.ifBlank { "Reminder" }}\n    ${repeatLine(context, t)} \u2022 ${statusLine(context, t, now)}"
+        }
+        val more = if (tasks.size > shown.size) {
+            "\n\n...and ${tasks.size - shown.size} more. Open Settings > Tools > Tasks to see all."
+        } else {
+            ""
+        }
+        return ToolResult(
+            ok = true,
+            thinking = "$baseThinking\n3. Read ${tasks.size} task(s) from tasks.json.",
+            answer = lines.joinToString("\n\n") + more
+        )
+    }
+
+    // Active tasks first, then missed, then done, so the useful ones are never cut off by the limit.
+    private fun rank(task: Task, now: Long): Int = when {
+        task.done -> 2
+        TaskScheduler.nextTriggerMillis(task, now) == null -> 1
+        else -> 0
+    }
+
+    private fun clockToMillis(hour: Int, minute: Int, tomorrow: Boolean, now: Long): Long {
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = now
+            set(Calendar.HOUR_OF_DAY, hour)
+            set(Calendar.MINUTE, minute)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        if (tomorrow || cal.timeInMillis <= now) cal.add(Calendar.DAY_OF_YEAR, 1)
+        return cal.timeInMillis
+    }
+
+    private fun repeatLine(context: Context, task: Task): String {
+        val clock = clockText(context, task.hour, task.minute)
+        return when (task.repeat) {
+            TaskStore.REPEAT_DAILY -> "Every day at $clock"
+            TaskStore.REPEAT_WEEKLY -> {
+                val names = dayOrder.filter { it in task.days }.joinToString(", ") { dayNames.getValue(it) }
+                "Every $names at $clock"
+            }
+            else -> "Once"
+        }
+    }
+
+    private fun statusLine(context: Context, task: Task, now: Long): String {
+        val next = TaskScheduler.nextTriggerMillis(task, now)
+        return when {
+            task.done -> "Done"
+            next == null -> "Missed"
+            else -> "Next: ${formatWhen(context, next, now)}"
+        }
+    }
+
+    // These small time helpers repeat the ones in TasksActivity, which are private there.
+    private fun clockText(context: Context, hour: Int, minute: Int): String {
+        val cal = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, hour)
+            set(Calendar.MINUTE, minute)
+        }
+        return SimpleDateFormat(clockPattern(context), Locale.getDefault()).format(cal.time)
+    }
+
+    private fun clockPattern(context: Context): String =
+        if (DateFormat.is24HourFormat(context)) "HH:mm" else "h:mm a"
+
+    private fun formatWhen(context: Context, millis: Long, now: Long): String {
+        val clock = SimpleDateFormat(clockPattern(context), Locale.getDefault()).format(Date(millis))
+        val dayDiff = ((startOfDay(millis) - startOfDay(now)) / 86_400_000.0).roundToInt()
+        return when (dayDiff) {
+            0 -> "Today $clock"
+            1 -> "Tomorrow $clock"
+            else -> SimpleDateFormat("EEE d MMM", Locale.getDefault()).format(Date(millis)) + " $clock"
+        }
+    }
+
+    private fun startOfDay(millis: Long): Long = Calendar.getInstance().apply {
+        timeInMillis = millis
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }.timeInMillis
 }
