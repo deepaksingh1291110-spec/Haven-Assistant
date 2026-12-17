@@ -39,6 +39,7 @@ class SideMenuDrawer(context: Context) : FrameLayout(context) {
     var onSelectHavenHistory: (() -> Unit)? = null
     var onSelectSession: ((String) -> Unit)? = null
     var onOpenSettings: (() -> Unit)? = null
+    var onOpenTasks: (() -> Unit)? = null
     var onClearCache: (() -> Unit)? = null
 
     private val bgColor = Color.rgb(10, 10, 10)
@@ -127,6 +128,9 @@ class SideMenuDrawer(context: Context) : FrameLayout(context) {
 
         content.addView(buildPreferenceRow(PrefIconType.SETTINGS, "Settings") {
             onOpenSettings?.invoke()
+        })
+        content.addView(buildPreferenceRow(PrefIconType.TASKS, "Tasks") {
+            onOpenTasks?.invoke()
         })
         content.addView(buildPreferenceRow(PrefIconType.MODEL, "Model management") {
             onClose?.invoke()
@@ -445,7 +449,7 @@ private class GreenShimmerTextView(context: Context, private val label: String) 
     }
 }
 
-private enum class PrefIconType { SETTINGS, MODEL, PRIVACY, STORAGE, ABOUT }
+private enum class PrefIconType { SETTINGS, TASKS, MODEL, PRIVACY, STORAGE, ABOUT }
 
 private class PrefVectorIcon(context: Context, private val type: PrefIconType) : View(context) {
     private val density = resources.displayMetrics.density
@@ -476,6 +480,15 @@ private class PrefVectorIcon(context: Context, private val type: PrefIconType) :
                         paint
                     )
                 }
+            }
+            PrefIconType.TASKS -> {
+                rect.set(cx - r * 0.95f, cy - r * 0.95f, cx + r * 0.95f, cy + r * 0.95f)
+                canvas.drawRoundRect(rect, 2.5f * density, 2.5f * density, paint)
+                path.reset()
+                path.moveTo(cx - r * 0.45f, cy + r * 0.02f)
+                path.lineTo(cx - r * 0.1f, cy + r * 0.38f)
+                path.lineTo(cx + r * 0.5f, cy - r * 0.38f)
+                canvas.drawPath(path, paint)
             }
             PrefIconType.MODEL -> {
                 rect.set(cx - r * 0.65f, cy - r * 0.65f, cx + r * 0.65f, cy + r * 0.65f)

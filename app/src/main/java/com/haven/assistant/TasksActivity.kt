@@ -103,9 +103,10 @@ class TasksActivity : Activity() {
         setContentView(root)
     }
 
-    // Reloading here keeps statuses fresh after an alarm fired while this screen was closed.
+    // Tapping a reminder opens this screen, so it also silences a reminder that is still buzzing.
     override fun onResume() {
         super.onResume()
+        TaskReceiver.stopVibration(this)
         refresh()
     }
 

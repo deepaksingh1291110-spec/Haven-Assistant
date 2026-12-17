@@ -156,6 +156,10 @@ class ChatActivity : Activity() {
                 closeDrawer()
                 startActivity(Intent(this@ChatActivity, SettingsActivity::class.java))
             }
+            onOpenTasks = {
+                closeDrawer()
+                startActivity(Intent(this@ChatActivity, TasksActivity::class.java))
+            }
             onClearCache = {
                 ChatStore.clearSessions(this@ChatActivity)
                 if (!isAssistantMode) {

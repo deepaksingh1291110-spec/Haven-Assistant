@@ -70,6 +70,7 @@ class SettingsActivity : Activity() {
 
     private var rulesEnabled = true
     private var draftModeEnabled = true
+    private var vibrateSeconds = DEFAULT_VIBRATE_SECONDS
 
     private var systemPrompt = DEFAULT_SYSTEM_PROMPT
     private var stopSequence = DEFAULT_STOP_SEQ
@@ -154,6 +155,7 @@ class SettingsActivity : Activity() {
         seedVal = prefs.getString("seed", "Random") ?: "Random"
         rulesEnabled = prefs.getBoolean("rules_enabled", true)
         draftModeEnabled = prefs.getBoolean("draft_mode", true)
+        vibrateSeconds = prefs.getInt(KEY_VIBRATE_SECONDS, DEFAULT_VIBRATE_SECONDS)
         systemPrompt = prefs.getString("system_prompt", DEFAULT_SYSTEM_PROMPT) ?: DEFAULT_SYSTEM_PROMPT
         stopSequence = prefs.getString("stop_sequence", DEFAULT_STOP_SEQ) ?: DEFAULT_STOP_SEQ
     }
@@ -172,6 +174,7 @@ class SettingsActivity : Activity() {
             .putString("seed", seedVal)
             .putBoolean("rules_enabled", rulesEnabled)
             .putBoolean("draft_mode", draftModeEnabled)
+            .putInt(KEY_VIBRATE_SECONDS, vibrateSeconds)
             .putString("system_prompt", systemPrompt)
             .putString("stop_sequence", stopSequence)
             .apply()
@@ -591,6 +594,10 @@ class SettingsActivity : Activity() {
         ) { draftModeEnabled = it })
         card.addView(thinDivider())
 
+        // 3b. How long a task reminder vibrates
+        card.addView(buildVibrationRow())
+        card.addView(thinDivider())
+
         // 4. Tasks shortcut and permissions & device setup rows
         tasksRow = actionStatusRow("Tasks & reminders") {
             startActivity(Intent(this@SettingsActivity, TasksActivity::class.java))
@@ -620,6 +627,42 @@ class SettingsActivity : Activity() {
         card.addView(appInfoRow)
 
         toolsContainer.addView(card, LinearLayout.LayoutParams(match, wrap))
+    }
+
+    // The pills only change vibrateSeconds; it is saved with Save & Reload like the other settings.
+    private fun buildVibrationRow(): View {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(12), 0, dp(12))
+        }
+        box.addView(label("Reminder vibration", 15f, titleColor))
+        box.addView(label("How long a task reminder buzzes when it appears.", 12.5f, softColor))
+
+        val options = listOf("Off" to 0, "3 s" to 3, "15 s" to 15, "1 min" to 60)
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(10), 0, 0)
+        }
+        val pills = mutableListOf<TextView>()
+        for ((idx, pair) in options.withIndex()) {
+            val pill = TextView(this).apply {
+                text = pair.first
+                textSize = 14f
+                gravity = Gravity.CENTER
+                setPadding(0, dp(10), 0, dp(10))
+                setOnClickListener {
+                    vibrateSeconds = pair.second
+                    pills.forEachIndexed { i, tv -> styleSelectPill(tv, options[i].second == vibrateSeconds) }
+                }
+            }
+            styleSelectPill(pill, pair.second == vibrateSeconds)
+            pills.add(pill)
+            val lp = LinearLayout.LayoutParams(0, wrap, 1f)
+            if (idx < options.lastIndex) lp.rightMargin = dp(8)
+            row.addView(pill, lp)
+        }
+        box.addView(row, LinearLayout.LayoutParams(match, wrap))
+        return box
     }
 
     private fun buildPromptsTab() {
@@ -876,6 +919,8 @@ class SettingsActivity : Activity() {
     companion object {
         const val EXTRA_TAB = "extra_tab"
         const val TAB_TOOLS = 1
+        const val KEY_VIBRATE_SECONDS = "vibrate_seconds"
+        const val DEFAULT_VIBRATE_SECONDS = 3
 
         private const val DEFAULT_SYSTEM_PROMPT =
             "You are Haven, a helpful assistant running on a mobile device.\n" +
