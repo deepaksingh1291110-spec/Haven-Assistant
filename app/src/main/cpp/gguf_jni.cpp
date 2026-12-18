@@ -187,9 +187,7 @@ Java_com_haven_assistant_GgufEngine_nativeLoad(
     }
 
     llama_model_params mparams = llama_model_default_params();
-    mparams.n_gpu_layers = 0; // CPU-only
-    mparams.use_mmap = true;
-    mparams.use_mlock = false;
+    mparams.n_gpu_layers = 0; // CPU-only (uses llama.cpp v1.1.1 default load flags)
 
     LOGI("Loading GGUF model: %s", path.c_str());
     g_model = llama_model_load_from_file(path.c_str(), mparams);
