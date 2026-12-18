@@ -178,6 +178,8 @@ class SettingsActivity : Activity() {
             .putString("system_prompt", systemPrompt)
             .putString("stop_sequence", stopSequence)
             .apply()
+        // Reload GGUF context on next chat so new threads/context_tokens apply cleanly
+        GgufEngine.unload()
         Toast.makeText(this, "Settings saved", Toast.LENGTH_SHORT).show()
         finish()
     }

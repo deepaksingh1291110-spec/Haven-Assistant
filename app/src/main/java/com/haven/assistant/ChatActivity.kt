@@ -339,10 +339,25 @@ class ChatActivity : Activity() {
     private fun sendCurrentMessage() {
         val text = inputField.text.toString().trim()
         if (text.isEmpty()) return
+        if (GgufEngine.isGenerating()) {
+            GgufEngine.stop()
+            return
+        }
         inputField.setText("")
 
         addUserBubble(text)
         val result = ToolEngine.handleInput(this, text)
+
+        if (result.unknown && GgufEngine.isMainModelGguf(this) && GgufEngine.isNativeAvailable()) {
+            if (isAssistantMode) {
+                ChatStore.appendAssistantHistory(this, "user", text)
+            } else {
+                currentSessionId = ChatStore.appendToSession(this, currentSessionId, "user", text)
+            }
+            runGgufReply(text)
+            return
+        }
+
         addAssistantCard(result)
         scrollToBottom()
 
@@ -358,6 +373,118 @@ class ChatActivity : Activity() {
                 currentSessionId = ChatStore.appendToSession(this, currentSessionId, "assistant", result.answer)
             }
         }
+    }
+
+    private fun runGgufReply(userText: String) {
+        val maxW = (resources.displayMetrics.widthPixels * 0.88f).toInt()
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = pillDrawable(cardColor, Color.rgb(38, 38, 42), dp(20))
+        }
+
+        val answerView = TextView(this).apply {
+            text = ""
+            textSize = 15.5f
+            setTextColor(titleColor)
+            setLineSpacing(0f, 1.22f)
+        }
+        card.addView(answerView, LinearLayout.LayoutParams(match, wrap))
+
+        val footerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, 0)
+        }
+        val metaText = TextView(this).apply {
+            text = "Starting GGUF CPU engine..."
+            textSize = 12f
+            setTextColor(softColor)
+        }
+        val stopBtn = TextView(this).apply {
+            text = "Stop"
+            textSize = 12.5f
+            setTextColor(Color.rgb(242, 138, 132))
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            background = pillDrawable(Color.rgb(42, 26, 26), Color.rgb(120, 62, 62), dp(16))
+            setOnClickListener {
+                GgufEngine.stop()
+                isEnabled = false
+                text = "Stopping..."
+            }
+        }
+        footerRow.addView(metaText, LinearLayout.LayoutParams(0, wrap, 1f))
+        footerRow.addView(stopBtn, LinearLayout.LayoutParams(wrap, wrap))
+        card.addView(footerRow, LinearLayout.LayoutParams(match, wrap))
+
+        val cardParams = LinearLayout.LayoutParams(maxW, wrap)
+        cardParams.bottomMargin = dp(16)
+        messagesColumn.addView(card, cardParams)
+        scrollToBottom()
+
+        val liveText = StringBuilder()
+
+        GgufEngine.generateAsync(
+            context = this,
+            userText = userText,
+            onStatus = { status ->
+                statusPill.text = status
+                metaText.text = status
+            },
+            onToken = { piece ->
+                liveText.append(piece)
+                answerView.text = liveText.toString()
+                scrollToBottom()
+            },
+            onComplete = { fullReply, stats, error ->
+                stopBtn.visibility = View.GONE
+                statusPill.text = "Rules engine • Ready"
+
+                if (error != null) {
+                    if (fullReply.isEmpty()) {
+                        answerView.text = "GGUF error: $error"
+                    }
+                    metaText.text = error
+                    CommandLog.addGguf(this, userText, "generate", "error", stats)
+                    return@generateAsync
+                }
+
+                if (fullReply.isNotEmpty()) {
+                    answerView.text = fullReply
+                }
+
+                val stopped = stats?.stopped == true
+                if (stats != null && stats.tokensPerSec > 0.0) {
+                    val pp = String.format(java.util.Locale.US, "%.0f", stats.promptMs)
+                    val tps = String.format(java.util.Locale.US, "%.1f", stats.tokensPerSec)
+                    val stateTag = if (stopped) " (stopped)" else ""
+                    metaText.text = "${stats.modelName} • ${pp}ms pp • ${tps} tok/s$stateTag"
+                } else if (stopped) {
+                    metaText.text = "Stopped"
+                } else {
+                    metaText.text = "Done"
+                }
+
+                CommandLog.addGguf(
+                    this,
+                    userText,
+                    "generate",
+                    if (stopped) "stopped" else "ok",
+                    stats
+                )
+
+                // Match ChatStore rule: save only clean final replies (never stopped replies)
+                if (!stopped && fullReply.isNotEmpty()) {
+                    if (isAssistantMode) {
+                        ChatStore.appendAssistantHistory(this, "assistant", fullReply)
+                    } else {
+                        currentSessionId = ChatStore.appendToSession(this, currentSessionId, "assistant", fullReply)
+                    }
+                }
+                scrollToBottom()
+            }
+        )
     }
 
     private fun addUserBubble(text: String) {

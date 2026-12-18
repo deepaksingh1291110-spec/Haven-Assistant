@@ -28,7 +28,8 @@ data class ToolResult(
     val ok: Boolean,
     val thinking: String,
     val answer: String,
-    val draftReply: DraftReply? = null
+    val draftReply: DraftReply? = null,
+    val unknown: Boolean = false
 )
 
 // Phase 4: Fast rules layer (if/else + patterns). Returns "unknown" when no rule matches so a model can take over later.
@@ -350,8 +351,9 @@ object ToolEngine {
             CommandLog.add(context, input, cmd.layer, "unknown", "no_rule_match")
             return ToolResult(
                 ok = false,
-                thinking = "1. Layer: ${cmd.layer}\n2. Result: No rule matched.\n3. Next: Ready to hand off to an on-device model once connected.",
-                answer = "I didn't recognize a built-in command for that yet. Once your GGUF or LiteRT-LM model is connected, it will handle open-ended requests here.\n\nTry: \"turn on flashlight\", \"is wifi on\", \"battery status\", \"open WhatsApp\", \"check messages\", or \"remind me to study at 9 pm\"."
+                thinking = "1. Layer: ${cmd.layer}\n2. Result: No rule matched.\n3. Next: Handing off to on-device GGUF model if available.",
+                answer = "I didn't recognize a built-in command for that yet. Select a .gguf model in Models to handle open-ended requests.\n\nTry: \"turn on flashlight\", \"is wifi on\", \"battery status\", \"open WhatsApp\", \"check messages\", or \"remind me to study at 9 pm\".",
+                unknown = true
             )
         }
 

@@ -344,6 +344,7 @@ class ModelManagementActivity : Activity() {
         if (!isMain) {
             box.addView(menuItem("Set as Main model", titleColor) {
                 cardPopup?.dismiss()
+                GgufEngine.unload()
                 prefs.edit().putString(KEY_MAIN_MODEL, file.name).apply()
                 refreshModels()
             })
@@ -354,6 +355,7 @@ class ModelManagementActivity : Activity() {
         })
         box.addView(menuItem("Delete model", Color.rgb(242, 138, 132)) {
             cardPopup?.dismiss()
+            GgufEngine.unloadIfMatches(file.name)
             if (file.delete()) {
                 if (isMain) prefs.edit().remove(KEY_MAIN_MODEL).apply()
                 Toast.makeText(this, "Deleted ${file.nameWithoutExtension}", Toast.LENGTH_SHORT).show()
@@ -397,6 +399,7 @@ class ModelManagementActivity : Activity() {
                     Toast.makeText(this, "A model with that name already exists", Toast.LENGTH_SHORT).show()
                     return@setPositiveButton
                 }
+                GgufEngine.unloadIfMatches(file.name)
                 if (file.renameTo(newFile)) {
                     if (isMain) {
                         prefs.edit().putString(KEY_MAIN_MODEL, newFile.name).apply()
