@@ -35,6 +35,12 @@ object GgufEngine {
         val message: String
     )
 
+    private data class BuiltPrompt(
+        val text: String,
+        val prefillThinkTag: Boolean,
+        val extraStops: List<String>
+    )
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor { r ->
         Thread(r, "haven-gguf-cpu").apply { priority = Thread.NORM_PRIORITY + 1 }
@@ -92,7 +98,6 @@ object GgufEngine {
     fun canSafelyLoad(context: Context, modelFile: File, ctxTokens: Int): LoadResult {
         val avail = getAvailableRamBytes(context)
         if (avail <= 0L) return LoadResult(true, "RAM check skipped")
-        // Rough estimate: model weights (mmap uses page cache) + KV/recurrent state + OS headroom
         val kvEstimate = (ctxTokens.coerceAtLeast(512).toLong() * 64L * 1024L)
         val needed = modelFile.length() + kvEstimate + OS_HEADROOM_BYTES
         return if (avail < needed) {
@@ -117,7 +122,6 @@ object GgufEngine {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val ctxTokens = prefs.getInt("context_tokens", 2048).coerceIn(512, 8192)
         val threads = prefs.getInt("threads", 4).coerceIn(1, 6)
-        // Pin to fast Cortex-A720 cores when using 1..4 threads
         val pinBig = threads <= 4
 
         if (loadedModelPath == modelFile.absolutePath && loadedCtx == ctxTokens && nativeIsLoaded()) {
@@ -164,9 +168,99 @@ object GgufEngine {
         }
     }
 
+    // Strips any <think>...</think> blocks and ignores "(stopped)" messages
+    // so only clean final answers are ever sent back to the model.
+    fun stripThinking(text: String): String {
+        var s = text
+        while (true) {
+            val open = s.indexOf("<think>", ignoreCase = true)
+            if (open < 0) break
+            val close = s.indexOf("</think>", startIndex = open + 7, ignoreCase = true)
+            s = if (close >= 0) {
+                s.removeRange(open, close + 8)
+            } else {
+                s.substring(0, open)
+            }
+        }
+        return s.trim()
+    }
+
+    private fun buildFormattedPrompt(
+        modelName: String,
+        systemPrompt: String,
+        history: List<Pair<String, String>>,
+        userText: String,
+        reasoningThinking: Boolean
+    ): BuiltPrompt {
+        val lower = modelName.lowercase()
+        val cleanHistory = history.mapNotNull { (role, content) ->
+            val trimmed = content.trim()
+            if (trimmed.isEmpty()) return@mapNotNull null
+            if (role == "assistant") {
+                if (trimmed.equals("(stopped)", ignoreCase = true)) return@mapNotNull null
+                val finalOnly = stripThinking(trimmed)
+                if (finalOnly.isEmpty() || finalOnly.equals("(stopped)", ignoreCase = true)) return@mapNotNull null
+                role to finalOnly
+            } else {
+                role to trimmed
+            }
+        }
+
+        val isGemma = lower.contains("gemma")
+        val isQwen = lower.contains("qwen")
+
+        if (isGemma) {
+            val sb = StringBuilder()
+            if (systemPrompt.isNotEmpty()) {
+                sb.append("<start_of_turn>user\n").append(systemPrompt).append("\n\n")
+                sb.append(userText.trim()).append("<end_of_turn>\n<start_of_turn>model\n")
+            } else {
+                for ((role, msg) in cleanHistory) {
+                    val tag = if (role == "assistant") "model" else "user"
+                    sb.append("<start_of_turn>").append(tag).append("\n").append(msg).append("<end_of_turn>\n")
+                }
+                sb.append("<start_of_turn>user\n").append(userText.trim()).append("<end_of_turn>\n<start_of_turn>model\n")
+            }
+            return BuiltPrompt(
+                text = sb.toString(),
+                prefillThinkTag = false,
+                extraStops = listOf("<end_of_turn>")
+            )
+        }
+
+        // ChatML format (Qwen3 / Qwen3.5 / LFM2 / default modern GGUFs)
+        val sb = StringBuilder()
+        if (systemPrompt.isNotEmpty()) {
+            sb.append("<|im_start|>system\n").append(systemPrompt).append("<|im_end|>\n")
+        }
+        for ((role, msg) in cleanHistory) {
+            val tag = if (role == "assistant") "assistant" else "user"
+            sb.append("<|im_start|>").append(tag).append("\n").append(msg).append("<|im_end|>\n")
+        }
+        sb.append("<|im_start|>user\n").append(userText.trim()).append("<|im_end|>\n")
+        sb.append("<|im_start|>assistant\n")
+
+        // Force thinking mode cleanly for Qwen models based on Settings -> Reasoning/Thinking
+        val prefillThink = isQwen && reasoningThinking
+        if (isQwen) {
+            if (reasoningThinking) {
+                sb.append("<think>\n")
+            } else {
+                sb.append("<think>\n\n</think>\n\n")
+            }
+        }
+
+        return BuiltPrompt(
+            text = sb.toString(),
+            prefillThinkTag = prefillThink,
+            extraStops = listOf("<|im_end|>", "<|endoftext|>")
+        )
+    }
+
     fun generateAsync(
         context: Context,
         userText: String,
+        history: List<Pair<String, String>> = emptyList(),
         onStatus: (String) -> Unit,
         onToken: (String) -> Unit,
         onComplete: (fullReply: String, stats: Stats?, error: String?) -> Unit
@@ -190,6 +284,7 @@ object GgufEngine {
                 val threads = prefs.getInt("threads", 4).coerceIn(1, 6)
                 val pinBig = threads <= 4
                 val maxReplyLen = prefs.getInt("max_reply_len", 512).coerceIn(32, 2048)
+                val reasoningThinking = prefs.getBoolean("reasoning_thinking", true)
 
                 val useCustom = prefs.getBoolean("custom_params", false)
                 val temp = if (useCustom) {
@@ -207,25 +302,35 @@ object GgufEngine {
 
                 val systemPrompt = prefs.getString("system_prompt", "")?.trim().orEmpty()
                 val stopRaw = prefs.getString("stop_sequence", "")?.trim().orEmpty()
-                val stopList = stopRaw.split(",", "\n")
+                val userStops = stopRaw.split(",", "\n")
                     .map { it.trim() }
                     .filter { it.isNotEmpty() }
 
-                val prompt = buildString {
-                    if (systemPrompt.isNotEmpty()) {
-                        append(systemPrompt).append("\n\n")
-                    }
-                    append("User: ").append(userText.trim()).append("\nAssistant: ")
-                }
-
                 val modelName = loadedModelName.orEmpty()
+                val built = buildFormattedPrompt(
+                    modelName = modelName,
+                    systemPrompt = systemPrompt,
+                    history = history,
+                    userText = userText,
+                    reasoningThinking = reasoningThinking
+                )
+                val stopList = (userStops + built.extraStops).distinct()
+
                 mainHandler.post { onStatus("GGUF \u2022 Thinking...") }
 
                 val sb = StringBuilder()
                 var hitStop = false
 
+                // If we prefilled "<think>\n" in the prompt, mirror it into the UI stream
+                // so ChatActivity automatically routes thinking into the collapsible box.
+                if (built.prefillThinkTag) {
+                    val opener = "<think>\n"
+                    sb.append(opener)
+                    mainHandler.post { onToken(opener) }
+                }
+
                 val ok = nativeGenerateStream(
-                    prompt,
+                    built.text,
                     maxReplyLen,
                     temp,
                     topK,
