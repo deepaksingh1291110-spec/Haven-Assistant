@@ -1,6 +1,16 @@
 package com.haven.assistant
 
-import android.app.Activity
+import androidx.activity.ComponentActivity
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.graphics.Color as ComposeColor
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.unit.sp
+import com.haven.chat.ui.chat.MarkdownText
 import android.content.Context
 import android.content.Intent
 import android.graphics.BlurMaskFilter
@@ -30,7 +40,7 @@ import android.widget.TextView
 import kotlin.math.max
 
 // Main chat interface wired to ToolEngine and ChatStore (persistent sessions + separate Haven Assistant history).
-class ChatActivity : Activity() {
+class ChatActivity : ComponentActivity() {
 
     private val screenColor = Color.rgb(10, 10, 10)
     private val titleColor = Color.rgb(236, 236, 240)
@@ -308,14 +318,22 @@ class ChatActivity : Activity() {
 
         sendButton = SendArrowButton(this).apply {
             isEnabled = false
-            setOnClickListener { sendCurrentMessage() }
+            setOnClickListener {
+                if (GgufEngine.isGenerating()) {
+                    GgufEngine.stop()
+                } else {
+                    sendCurrentMessage()
+                }
+            }
         }
         inputField.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                val hasText = !s.isNullOrBlank()
-                sendButton.isEnabled = hasText
-                sendButton.setActive(hasText)
+                if (!GgufEngine.isGenerating()) {
+                    val hasText = !s.isNullOrBlank()
+                    sendButton.isEnabled = hasText
+                    sendButton.setActive(hasText)
+                }
             }
             override fun afterTextChanged(s: Editable?) {}
         })
@@ -375,6 +393,87 @@ class ChatActivity : Activity() {
         }
     }
 
+    private data class SplitReply(
+        val thinking: String,
+        val answer: String,
+        val hasThinking: Boolean,
+        val insideThinking: Boolean
+    )
+
+    private fun splitThinking(raw: String): SplitReply {
+        val openTag = "<think>"
+        val closeTag = "</think>"
+        val openIdx = raw.indexOf(openTag, ignoreCase = true)
+        if (openIdx < 0) {
+            return SplitReply(thinking = "", answer = raw, hasThinking = false, insideThinking = false)
+        }
+        val before = raw.substring(0, openIdx).trim()
+        val afterOpen = raw.substring(openIdx + openTag.length)
+        val closeIdx = afterOpen.indexOf(closeTag, ignoreCase = true)
+        if (closeIdx < 0) {
+            return SplitReply(
+                thinking = afterOpen.trimStart(),
+                answer = before,
+                hasThinking = true,
+                insideThinking = true
+            )
+        }
+        val thought = afterOpen.substring(0, closeIdx).trim()
+        val rest = afterOpen.substring(closeIdx + closeTag.length).trim()
+        val combinedAnswer = if (before.isNotEmpty() && rest.isNotEmpty()) "$before\n\n$rest" else (rest.ifEmpty { before })
+        return SplitReply(
+            thinking = thought,
+            answer = combinedAnswer,
+            hasThinking = thought.isNotEmpty(),
+            insideThinking = false
+        )
+    }
+
+    private val havenDarkColors = darkColorScheme(
+        primary = ComposeColor(0xFF6EDC8C),
+        background = ComposeColor(0xFF0A0A0A),
+        surface = ComposeColor(0xFF161618),
+        surfaceVariant = ComposeColor(0xFF1F1F24),
+        onSurface = ComposeColor(0xFFEEEEEE),
+        onSurfaceVariant = ComposeColor(0xFFA8A8B2),
+        outline = ComposeColor(0xFF2E2E36),
+        outlineVariant = ComposeColor(0xFF28282E)
+    )
+
+    private fun createMarkdownView(
+        state: MutableState<String>,
+        textColor: Int,
+        fontSizeSp: Float,
+        lineHeightSp: Float
+    ): ComposeView = ComposeView(this).apply {
+        setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
+        setContent {
+            MaterialTheme(colorScheme = havenDarkColors) {
+                SelectionContainer {
+                    MarkdownText(
+                        text = state.value,
+                        color = ComposeColor(textColor),
+                        style = MaterialTheme.typography.bodyLarge.copy(
+                            fontSize = fontSizeSp.sp,
+                            lineHeight = lineHeightSp.sp
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun setGeneratingUi(active: Boolean) {
+        sendButton.setStopMode(active)
+        if (active) {
+            sendButton.isEnabled = true
+        } else {
+            val hasText = !inputField.text.isNullOrBlank()
+            sendButton.isEnabled = hasText
+            sendButton.setActive(hasText)
+        }
+    }
+
     private fun runGgufReply(userText: String) {
         val maxW = (resources.displayMetrics.widthPixels * 0.88f).toInt()
         val card = LinearLayout(this).apply {
@@ -383,78 +482,142 @@ class ChatActivity : Activity() {
             background = pillDrawable(cardColor, Color.rgb(38, 38, 42), dp(20))
         }
 
-        val answerView = TextView(this).apply {
-            text = ""
-            textSize = 15.5f
+        val thinkingState = mutableStateOf("")
+        val answerState = mutableStateOf("")
+
+        // Collapsible thinking box (hidden automatically when a reply has no <think> block)
+        val thinkingContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = pillDrawable(thinkingBoxColor, Color.rgb(42, 42, 48), dp(14))
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val headerTitle = TextView(this).apply {
+            text = "Thinking process"
+            textSize = 14.5f
             setTextColor(titleColor)
-            setLineSpacing(0f, 1.22f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        val chevron = ChevronIcon(this, expanded = true)
+        header.addView(headerTitle, LinearLayout.LayoutParams(0, wrap, 1f))
+        header.addView(chevron, LinearLayout.LayoutParams(dp(24), dp(24)))
+
+        val thinkingBody = createMarkdownView(thinkingState, softColor, 13.5f, 18.5f).apply {
+            setPadding(0, dp(8), 0, dp(2))
+        }
+        thinkingContainer.addView(header, LinearLayout.LayoutParams(match, wrap))
+        thinkingContainer.addView(thinkingBody, LinearLayout.LayoutParams(match, wrap))
+
+        val thinkParams = LinearLayout.LayoutParams(match, wrap).apply {
+            bottomMargin = dp(12)
+        }
+        card.addView(thinkingContainer, thinkParams)
+
+        val answerView = createMarkdownView(answerState, titleColor, 15.5f, 22f).apply {
+            visibility = View.GONE
         }
         card.addView(answerView, LinearLayout.LayoutParams(match, wrap))
 
-        val footerRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(10), 0, 0)
-        }
         val metaText = TextView(this).apply {
             text = "Starting GGUF CPU engine..."
             textSize = 12f
             setTextColor(softColor)
+            setPadding(0, dp(8), 0, 0)
         }
-        val stopBtn = TextView(this).apply {
-            text = "Stop"
-            textSize = 12.5f
-            setTextColor(Color.rgb(242, 138, 132))
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setPadding(dp(14), dp(6), dp(14), dp(6))
-            background = pillDrawable(Color.rgb(42, 26, 26), Color.rgb(120, 62, 62), dp(16))
-            setOnClickListener {
-                GgufEngine.stop()
-                isEnabled = false
-                text = "Stopping..."
-            }
-        }
-        footerRow.addView(metaText, LinearLayout.LayoutParams(0, wrap, 1f))
-        footerRow.addView(stopBtn, LinearLayout.LayoutParams(wrap, wrap))
-        card.addView(footerRow, LinearLayout.LayoutParams(match, wrap))
+        card.addView(metaText, LinearLayout.LayoutParams(match, wrap))
 
         val cardParams = LinearLayout.LayoutParams(maxW, wrap)
         cardParams.bottomMargin = dp(16)
         messagesColumn.addView(card, cardParams)
         scrollToBottom()
 
+        val modelLabel = GgufEngine.getMainModelFile(this)?.nameWithoutExtension?.take(24) ?: "GGUF"
         val liveText = StringBuilder()
+        var userToggledCollapse = false
+        header.setOnClickListener {
+            userToggledCollapse = true
+            val expand = thinkingBody.visibility != View.VISIBLE
+            thinkingBody.visibility = if (expand) View.VISIBLE else View.GONE
+            chevron.setExpanded(expand)
+        }
+
+        setGeneratingUi(true)
 
         GgufEngine.generateAsync(
             context = this,
             userText = userText,
             onStatus = { status ->
-                statusPill.text = status
-                metaText.text = status
+                val displayStatus = if (status.contains("Thinking")) {
+                    "$modelLabel • Thinking..."
+                } else {
+                    status
+                }
+                statusPill.text = displayStatus
+                metaText.text = displayStatus
             },
             onToken = { piece ->
                 liveText.append(piece)
-                answerView.text = liveText.toString()
+                val parsed = splitThinking(liveText.toString())
+
+                if (parsed.hasThinking) {
+                    thinkingContainer.visibility = View.VISIBLE
+                    thinkingState.value = parsed.thinking
+                }
+
+                if (parsed.answer.isNotEmpty()) {
+                    answerView.visibility = View.VISIBLE
+                    answerState.value = parsed.answer
+                } else if (!parsed.hasThinking && liveText.isNotEmpty()) {
+                    answerView.visibility = View.VISIBLE
+                    answerState.value = liveText.toString()
+                }
                 scrollToBottom()
             },
             onComplete = { fullReply, stats, error ->
-                stopBtn.visibility = View.GONE
+                setGeneratingUi(false)
                 statusPill.text = "Rules engine • Ready"
 
+                val parsed = splitThinking(fullReply)
+                val stopped = stats?.stopped == true
+
                 if (error != null) {
-                    if (fullReply.isEmpty()) {
-                        answerView.text = "GGUF error: $error"
+                    answerView.visibility = View.VISIBLE
+                    answerState.value = if (parsed.answer.isEmpty()) {
+                        "GGUF error: $error"
+                    } else {
+                        parsed.answer
                     }
                     metaText.text = error
                     CommandLog.addGguf(this, userText, "generate", "error", stats)
+                    scrollToBottom()
                     return@generateAsync
                 }
 
-                if (fullReply.isNotEmpty()) {
-                    answerView.text = fullReply
+                if (parsed.hasThinking) {
+                    thinkingContainer.visibility = View.VISIBLE
+                    thinkingState.value = parsed.thinking
+                    // Auto-collapse thinking box once the final answer is ready
+                    if (!stopped && parsed.answer.isNotEmpty() && !userToggledCollapse) {
+                        thinkingBody.visibility = View.GONE
+                        chevron.setExpanded(false)
+                    }
+                } else {
+                    thinkingContainer.visibility = View.GONE
                 }
 
-                val stopped = stats?.stopped == true
+                val cleanAnswer = parsed.answer.trim()
+                if (cleanAnswer.isNotEmpty()) {
+                    answerView.visibility = View.VISIBLE
+                    answerState.value = cleanAnswer
+                } else if (stopped) {
+                    answerView.visibility = View.VISIBLE
+                    answerState.value = "(stopped)"
+                }
+
                 if (stats != null && stats.tokensPerSec > 0.0) {
                     val pp = String.format(java.util.Locale.US, "%.0f", stats.promptMs)
                     val tps = String.format(java.util.Locale.US, "%.1f", stats.tokensPerSec)
@@ -474,12 +637,12 @@ class ChatActivity : Activity() {
                     stats
                 )
 
-                // Match ChatStore rule: save only clean final replies (never stopped replies)
-                if (!stopped && fullReply.isNotEmpty()) {
+                // Save ONLY clean final answer (no <think> block, never stopped replies)
+                if (!stopped && cleanAnswer.isNotEmpty()) {
                     if (isAssistantMode) {
-                        ChatStore.appendAssistantHistory(this, "assistant", fullReply)
+                        ChatStore.appendAssistantHistory(this, "assistant", cleanAnswer)
                     } else {
-                        currentSessionId = ChatStore.appendToSession(this, currentSessionId, "assistant", fullReply)
+                        currentSessionId = ChatStore.appendToSession(this, currentSessionId, "assistant", cleanAnswer)
                     }
                 }
                 scrollToBottom()
@@ -512,12 +675,7 @@ class ChatActivity : Activity() {
             setPadding(dp(14), dp(14), dp(14), dp(14))
             background = pillDrawable(cardColor, Color.rgb(38, 38, 42), dp(20))
         }
-        val answerView = TextView(this).apply {
-            text = answer
-            textSize = 15.5f
-            setTextColor(titleColor)
-            setLineSpacing(0f, 1.22f)
-        }
+        val answerView = createMarkdownView(mutableStateOf(answer), titleColor, 15.5f, 22f)
         card.addView(answerView, LinearLayout.LayoutParams(match, wrap))
         val cardParams = LinearLayout.LayoutParams(maxW, wrap)
         cardParams.bottomMargin = dp(16)
@@ -831,7 +989,9 @@ private class SlidersIcon(context: Context) : View(context) {
 private class SendArrowButton(context: Context) : View(context) {
     private val density = resources.displayMetrics.density
     private var active = false
+    private var stopMode = false
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val iconFillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 2f * density
@@ -851,10 +1011,26 @@ private class SendArrowButton(context: Context) : View(context) {
         invalidate()
     }
 
+    fun setStopMode(isStop: Boolean) {
+        stopMode = isStop
+        contentDescription = if (isStop) "Stop" else "Send"
+        invalidate()
+    }
+
     override fun onDraw(canvas: Canvas) {
         val cx = width / 2f
         val cy = height / 2f
         val r = (minOf(width, height) / 2f) - 2f * density
+
+        if (stopMode) {
+            bgPaint.color = Color.rgb(194, 214, 255)
+            canvas.drawCircle(cx, cy, r, bgPaint)
+            iconFillPaint.color = Color.rgb(15, 61, 130)
+            val half = 5.2f * density
+            val cr = 1.6f * density
+            canvas.drawRoundRect(cx - half, cy - half, cx + half, cy + half, cr, cr, iconFillPaint)
+            return
+        }
 
         bgPaint.color = if (active) Color.rgb(18, 100, 227) else Color.rgb(44, 44, 48)
         canvas.drawCircle(cx, cy, r, bgPaint)
