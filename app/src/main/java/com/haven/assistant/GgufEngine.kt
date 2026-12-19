@@ -98,12 +98,12 @@ object GgufEngine {
     fun canSafelyLoad(context: Context, modelFile: File, ctxTokens: Int): LoadResult {
         val avail = getAvailableRamBytes(context)
         if (avail <= 0L) return LoadResult(true, "RAM check skipped")
-        val kvEstimate = (ctxTokens.coerceAtLeast(512).toLong() * 64L * 1024L)
-        val needed = modelFile.length() + kvEstimate + OS_HEADROOM_BYTES
-        return if (avail < needed) {
-            val needMb = needed / (1024L * 1024L)
+        // llama.cpp uses mmap (file-backed pages) and Android reclaims cached RAM on demand,
+        // so we only block when free RAM is critically low (< 300 MB).
+        val minCriticalBytes = 300L * 1024L * 1024L
+        return if (avail < minCriticalBytes) {
             val availMb = avail / (1024L * 1024L)
-            LoadResult(false, "Low RAM: need ~${needMb} MB free, have ${availMb} MB")
+            LoadResult(false, "Critically low RAM: only ${availMb} MB free")
         } else {
             LoadResult(true, "OK")
         }
