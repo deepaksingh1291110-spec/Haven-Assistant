@@ -59,12 +59,13 @@ object AutoReplyManager {
         val lowerText = msg.text.lowercase(Locale.ROOT)
         if (blockedKeywords.any { lowerText.contains(it) }) return
 
-        // Whitelist check (empty whitelist = safe no-op, never replies to strangers)
+        // Optional whitelist check: empty whitelist allows all 1-on-1 senders.
+        // Groups, OTP/bank alerts, AI echoes, and rate limits (2/min, 25/day) remain active.
         val whitelist = getWhitelist(context)
-        if (whitelist.isEmpty()) return
         val lowerSender = msg.sender.lowercase(Locale.ROOT)
-        val allowed = whitelist.any { lowerSender.contains(it) }
-        if (!allowed) return
+        if (whitelist.isNotEmpty() && whitelist.none { lowerSender.contains(it) }) {
+            return
+        }
 
         // Check rate limits before even waking the model
         if (!hasRateBudget(msg.appKey)) {
