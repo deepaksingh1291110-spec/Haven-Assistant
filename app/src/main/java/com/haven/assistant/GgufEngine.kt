@@ -88,6 +88,21 @@ object GgufEngine {
         return if (file.exists() && file.isFile) file else null
     }
 
+    fun getModelShortName(context: Context): String {
+        val name = getMainModelFile(context)?.nameWithoutExtension ?: return "GGUF"
+        val lower = name.lowercase()
+        return when {
+            lower.contains("nemotron") -> "Nemotron"
+            lower.contains("qwen") -> "Qwen"
+            lower.contains("gemma") -> "Gemma"
+            lower.contains("lfm") -> "LFM"
+            lower.contains("mamba") -> "Mamba"
+            lower.contains("llama") -> "Llama"
+            lower.contains("phi") -> "Phi"
+            else -> name.substringBefore("-").substringBefore("_").take(14).ifEmpty { "GGUF" }
+        }
+    }
+
     fun getAvailableRamBytes(context: Context): Long {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return 0L
         val info = ActivityManager.MemoryInfo()
@@ -322,7 +337,8 @@ object GgufEngine {
         val appCtx = context.applicationContext
         worker.execute {
             try {
-                mainHandler.post { onStatus("GGUF \u2022 Loading model...") }
+                val shortName = getModelShortName(appCtx)
+                mainHandler.post { onStatus("$shortName \u2022 Loading...") }
                 val loadRes = ensureLoaded(appCtx)
                 if (!loadRes.ok) {
                     mainHandler.post { onComplete("", null, loadRes.message) }
@@ -365,18 +381,12 @@ object GgufEngine {
                 )
                 val stopList = (userStops + built.extraStops).distinct()
 
-                mainHandler.post { onStatus("GGUF \u2022 Thinking...") }
+                mainHandler.post { onStatus("$shortName \u2022 Reading...") }
 
                 val sb = StringBuilder()
                 var hitStop = false
-
-                // If we prefilled "<think>\n" in the prompt, mirror it into the UI stream
-                // so ChatActivity automatically routes thinking into the collapsible box.
-                if (built.prefillThinkTag) {
-                    val opener = "<think>\n"
-                    sb.append(opener)
-                    mainHandler.post { onToken(opener) }
-                }
+                var gotFirstToken = false
+                var currentStage = "reading"
 
                 val ok = nativeGenerateStream(
                     built.text,
@@ -390,6 +400,16 @@ object GgufEngine {
                     object : TokenCallback {
                         override fun onToken(piece: String) {
                             if (hitStop) return
+
+                            if (!gotFirstToken) {
+                                gotFirstToken = true
+                                if (built.prefillThinkTag) {
+                                    val opener = "<think>\n"
+                                    sb.append(opener)
+                                    mainHandler.post { onToken(opener) }
+                                }
+                            }
+
                             sb.append(piece)
 
                             for (seq in stopList) {
@@ -400,6 +420,17 @@ object GgufEngine {
                                     nativeStop()
                                     return
                                 }
+                            }
+
+                            val full = sb.toString()
+                            val openIdx = full.indexOf("<think>", ignoreCase = true)
+                            val closeIdx = if (openIdx >= 0) full.indexOf("</think>", startIndex = openIdx + 7, ignoreCase = true) else -1
+                            val nextStage = if (openIdx >= 0 && closeIdx < 0) "thinking" else "answering"
+
+                            if (nextStage != currentStage) {
+                                currentStage = nextStage
+                                val label = if (nextStage == "thinking") "$shortName \u2022 Thinking..." else "$shortName \u2022 Answering..."
+                                mainHandler.post { onStatus(label) }
                             }
 
                             mainHandler.post { onToken(piece) }

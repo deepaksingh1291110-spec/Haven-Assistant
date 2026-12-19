@@ -3,6 +3,7 @@ package com.haven.assistant
 import android.app.NotificationManager
 import android.content.Context
 import android.text.format.DateFormat
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -383,6 +384,64 @@ object ToolEngine {
             thinking = "1. Action: reply_message (confirmed by user)\n2. Target: ${draft.sender} (${draft.app})\n3. Outcome: $msg",
             answer = msg
         )
+    }
+
+    private val knownActions = setOf(
+        "flashlight", "get_status", "open_panel", "battery_storage",
+        "set_volume", "set_timer", "open_app", "get_messages",
+        "reply_message", "add_task", "list_tasks"
+    )
+
+    // Parses a JSON tool call returned by a GGUF model and runs it through SafetyGate + dispatch.
+    // Returns null if the reply is normal chat text (or "unknown").
+    fun executeModelJson(
+        context: Context,
+        rawAnswer: String,
+        userInput: String,
+        tier: SpeakerTier = SpeakerTier.OWNER
+    ): ToolResult? {
+        val start = rawAnswer.indexOf('{')
+        val end = rawAnswer.lastIndexOf('}')
+        if (start < 0 || end <= start) return null
+
+        val jsonText = rawAnswer.substring(start, end + 1)
+        val obj = try {
+            JSONObject(jsonText)
+        } catch (_: Throwable) {
+            return null
+        }
+
+        val action = obj.optString("action", "").trim().lowercase()
+        if (action.isEmpty() || action == "unknown" || action !in knownActions) return null
+
+        val target = obj.optString("target", "").trim()
+        val paramsObj = obj.optJSONObject("params")
+        val params = mutableMapOf<String, String>()
+        if (paramsObj != null) {
+            val keys = paramsObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = paramsObj.opt(k)
+                if (v != null && v != JSONObject.NULL) {
+                    params[k] = v.toString()
+                }
+            }
+        }
+
+        val cmd = Command(action = action, target = target, params = params, layer = "gguf")
+        val blockReason = SafetyGate.check(context, cmd, tier)
+        if (blockReason != null) {
+            CommandLog.add(context, userInput, "gguf", action, "blocked")
+            return ToolResult(
+                ok = false,
+                thinking = "1. Layer: gguf\n2. Parsed: $action ($target)\n3. SafetyGate: $blockReason",
+                answer = blockReason
+            )
+        }
+
+        val result = dispatch(context, cmd, tier)
+        CommandLog.add(context, userInput, "gguf", action, if (result.ok) "ok" else "failed")
+        return result
     }
 
     private fun dispatch(context: Context, cmd: Command, tier: SpeakerTier): ToolResult {

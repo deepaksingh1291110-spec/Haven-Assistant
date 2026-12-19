@@ -139,7 +139,7 @@ class ChatActivity : ComponentActivity() {
             statusPill.text = "Assistant off \u2022 Tap sliders"
             statusPill.setTextColor(softColor)
         } else {
-            statusPill.text = "Rules engine \u2022 Ready"
+            statusPill.text = readyStatusLabel()
             statusPill.setTextColor(greenColor)
         }
     }
@@ -274,7 +274,7 @@ class ChatActivity : ComponentActivity() {
         row.setPadding(dp(16), dp(2), dp(16), dp(8))
 
         statusPill = TextView(this).apply {
-            text = "Rules engine \u2022 Ready"
+            text = readyStatusLabel()
             textSize = 13.5f
             setTextColor(greenColor)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -465,6 +465,14 @@ class ChatActivity : ComponentActivity() {
         }
     }
 
+    private fun readyStatusLabel(): String {
+        return if (GgufEngine.isMainModelGguf(this) && GgufEngine.isNativeAvailable()) {
+            "${GgufEngine.getModelShortName(this)} • Ready"
+        } else {
+            "Rules engine • Ready"
+        }
+    }
+
     private fun setGeneratingUi(active: Boolean) {
         sendButton.setStopMode(active)
         if (active) {
@@ -537,7 +545,6 @@ class ChatActivity : ComponentActivity() {
         messagesColumn.addView(card, cardParams)
         scrollToBottom()
 
-        val modelLabel = GgufEngine.getMainModelFile(this)?.nameWithoutExtension?.take(24) ?: "GGUF"
         val liveText = StringBuilder()
         var userToggledCollapse = false
         header.setOnClickListener {
@@ -553,13 +560,8 @@ class ChatActivity : ComponentActivity() {
             context = this,
             userText = userText,
             onStatus = { status ->
-                val displayStatus = if (status.contains("Thinking")) {
-                    "$modelLabel • Thinking..."
-                } else {
-                    status
-                }
-                statusPill.text = displayStatus
-                metaText.text = displayStatus
+                statusPill.text = status
+                metaText.text = status
             },
             onToken = { piece ->
                 liveText.append(piece)
@@ -581,7 +583,7 @@ class ChatActivity : ComponentActivity() {
             },
             onComplete = { fullReply, stats, error ->
                 setGeneratingUi(false)
-                statusPill.text = "Rules engine • Ready"
+                statusPill.text = readyStatusLabel()
 
                 val parsed = splitThinking(fullReply)
                 val stopped = stats?.stopped == true
@@ -612,12 +614,39 @@ class ChatActivity : ComponentActivity() {
                 }
 
                 val cleanAnswer = parsed.answer.trim()
-                if (cleanAnswer.isNotEmpty()) {
+                val toolResult = if (!stopped && cleanAnswer.isNotEmpty()) {
+                    ToolEngine.executeModelJson(this, cleanAnswer, userText)
+                } else {
+                    null
+                }
+                val finalDisplay = toolResult?.answer ?: cleanAnswer
+
+                if (finalDisplay.isNotEmpty()) {
                     answerView.visibility = View.VISIBLE
-                    answerState.value = cleanAnswer
+                    answerState.value = finalDisplay
                 } else if (stopped) {
                     answerView.visibility = View.VISIBLE
                     answerState.value = "(stopped)"
+                }
+
+                // If the model drafted a message reply, show a confirm button before sending
+                toolResult?.draftReply?.let { draft ->
+                    val confirmBtn = TextView(this).apply {
+                        text = "Send Reply"
+                        textSize = 14f
+                        setTextColor(Color.BLACK)
+                        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                        gravity = Gravity.CENTER
+                        setPadding(dp(16), dp(9), dp(16), dp(9))
+                        background = pillDrawable(Color.rgb(110, 220, 140), Color.rgb(110, 220, 140), dp(16))
+                        setOnClickListener {
+                            isEnabled = false
+                            val sent = ToolEngine.executeConfirmedReply(this@ChatActivity, draft)
+                            answerState.value = sent.answer
+                            visibility = View.GONE
+                        }
+                    }
+                    card.addView(confirmBtn, LinearLayout.LayoutParams(wrap, wrap).apply { topMargin = dp(10) })
                 }
 
                 if (stats != null && stats.tokensPerSec > 0.0) {
@@ -634,17 +663,17 @@ class ChatActivity : ComponentActivity() {
                 CommandLog.addGguf(
                     this,
                     userText,
-                    "generate",
+                    if (toolResult != null) "tool_exec" else "generate",
                     if (stopped) "stopped" else "ok",
                     stats
                 )
 
-                // Save ONLY clean final answer (no <think> block, never stopped replies)
-                if (!stopped && cleanAnswer.isNotEmpty()) {
+                // Save ONLY clean final answer (no <think> block, never stopped or unconfirmed draft replies)
+                if (!stopped && finalDisplay.isNotEmpty() && toolResult?.draftReply == null) {
                     if (isAssistantMode) {
-                        ChatStore.appendAssistantHistory(this, "assistant", cleanAnswer)
+                        ChatStore.appendAssistantHistory(this, "assistant", finalDisplay)
                     } else {
-                        currentSessionId = ChatStore.appendToSession(this, currentSessionId, "assistant", cleanAnswer)
+                        currentSessionId = ChatStore.appendToSession(this, currentSessionId, "assistant", finalDisplay)
                     }
                 }
                 scrollToBottom()
