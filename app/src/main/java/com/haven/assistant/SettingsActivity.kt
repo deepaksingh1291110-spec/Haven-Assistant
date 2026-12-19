@@ -867,11 +867,18 @@ class SettingsActivity : Activity() {
 
     private fun refreshToolStatuses() {
         val selectedModel = prefs.getString(ModelManagementActivity.KEY_MAIN_MODEL, "").orEmpty()
-        modelSelectorText.text = if (selectedModel.isEmpty()) {
-            "No model selected (Tap Manage)"
+        val selectedStt = prefs.getString(ModelManagementActivity.KEY_MAIN_STT_MODEL, "").orEmpty()
+        val chatLine = if (selectedModel.isEmpty()) {
+            "Chat: None (Tap Manage)"
         } else {
-            selectedModel.substringBeforeLast('.')
+            "Chat: " + selectedModel.substringBeforeLast('.')
         }
+        val sttLine = if (selectedStt.isEmpty()) {
+            "STT: None"
+        } else {
+            "STT: " + selectedStt.substringBeforeLast('.')
+        }
+        modelSelectorText.text = "$chatLine\n$sttLine"
         serviceSwitch.isChecked = Prefs.isEnabled(this)
         val msgOk = HavenNotificationListener.isPermissionGranted(this)
         messageAccessRow.text = "Message access: " + if (msgOk) "Allowed" else "Tap to allow"

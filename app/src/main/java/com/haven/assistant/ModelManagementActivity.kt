@@ -183,8 +183,8 @@ class ModelManagementActivity : Activity() {
     private fun importModelUri(uri: Uri) {
         val rawName = resolveFileName(uri)
         val lower = rawName.lowercase(Locale.ROOT)
-        if (!lower.endsWith(".gguf") && !lower.endsWith(".litertlm")) {
-            Toast.makeText(this, "Only .gguf and .litertlm files are supported", Toast.LENGTH_LONG).show()
+        if (!lower.endsWith(".gguf") && !lower.endsWith(".litertlm") && !lower.endsWith(".bin")) {
+            Toast.makeText(this, "Only .gguf, .litertlm, and .bin files are supported", Toast.LENGTH_LONG).show()
             return
         }
 
@@ -262,12 +262,12 @@ class ModelManagementActivity : Activity() {
         modelsContainer.removeAllViews()
         val files = modelsDir.listFiles { f ->
             val n = f.name.lowercase(Locale.ROOT)
-            f.isFile && (n.endsWith(".gguf") || n.endsWith(".litertlm"))
+            f.isFile && (n.endsWith(".gguf") || n.endsWith(".litertlm") || n.endsWith(".bin"))
         }?.sortedBy { it.name.lowercase(Locale.ROOT) }.orEmpty()
 
         if (files.isEmpty()) {
             modelsContainer.addView(TextView(this).apply {
-                text = "No .gguf or .litertlm models added yet."
+                text = "No .gguf, .litertlm, or .bin models added yet."
                 textSize = 14f
                 setTextColor(softColor)
                 gravity = Gravity.CENTER
@@ -277,17 +277,23 @@ class ModelManagementActivity : Activity() {
         }
 
         val mainModel = prefs.getString(KEY_MAIN_MODEL, "")
+        val mainSttModel = prefs.getString(KEY_MAIN_STT_MODEL, "")
         for (file in files) {
-            modelsContainer.addView(buildModelCard(file, file.name == mainModel))
+            modelsContainer.addView(buildModelCard(file, file.name == mainModel, file.name == mainSttModel))
         }
     }
 
-    private fun buildModelCard(file: File, isMain: Boolean): View {
+    private fun buildModelCard(file: File, isMain: Boolean, isStt: Boolean): View {
+        val cardBorder = when {
+            isMain -> Color.rgb(42, 78, 54)
+            isStt -> Color.rgb(46, 80, 120)
+            else -> borderColor
+        }
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(16), dp(16), dp(8), dp(16))
-            background = pillDrawable(cardColor, if (isMain) Color.rgb(42, 78, 54) else borderColor, dp(20))
+            background = pillDrawable(cardColor, cardBorder, dp(20))
         }
 
         val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -298,7 +304,11 @@ class ModelManagementActivity : Activity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         })
 
-        val formatLabel = if (file.extension.equals("litertlm", ignoreCase = true)) "LiteRT-LM" else "GGUF"
+        val formatLabel = when {
+            file.extension.equals("litertlm", ignoreCase = true) -> "LiteRT-LM"
+            file.extension.equals("bin", ignoreCase = true) -> "BIN / Whisper"
+            else -> "GGUF"
+        }
         info.addView(TextView(this).apply {
             text = "$formatLabel \u2022 ${formatSize(file.length())}"
             textSize = 13.5f
@@ -306,15 +316,29 @@ class ModelManagementActivity : Activity() {
             setPadding(0, dp(4), 0, dp(10))
         })
 
-        if (isMain) {
-            info.addView(TextView(this).apply {
-                text = "Main \u2022 Not loaded"
-                textSize = 13f
-                setTextColor(greenColor)
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setPadding(dp(12), dp(5), dp(12), dp(5))
-                background = pillDrawable(greenFillDark, Color.rgb(42, 78, 54), dp(999))
-            }, LinearLayout.LayoutParams(wrap, wrap))
+        if (isMain || isStt) {
+            val badgeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            if (isMain) {
+                badgeRow.addView(TextView(this).apply {
+                    text = "Main Chat"
+                    textSize = 13f
+                    setTextColor(greenColor)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    setPadding(dp(12), dp(5), dp(12), dp(5))
+                    background = pillDrawable(greenFillDark, Color.rgb(42, 78, 54), dp(999))
+                }, LinearLayout.LayoutParams(wrap, wrap).apply { rightMargin = dp(8) })
+            }
+            if (isStt) {
+                badgeRow.addView(TextView(this).apply {
+                    text = "Main STT"
+                    textSize = 13f
+                    setTextColor(Color.rgb(138, 199, 255))
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    setPadding(dp(12), dp(5), dp(12), dp(5))
+                    background = pillDrawable(Color.rgb(21, 40, 60), Color.rgb(46, 80, 120), dp(999))
+                }, LinearLayout.LayoutParams(wrap, wrap))
+            }
+            info.addView(badgeRow, LinearLayout.LayoutParams(wrap, wrap))
         } else {
             info.addView(TextView(this).apply {
                 text = "Not in use"
@@ -326,7 +350,7 @@ class ModelManagementActivity : Activity() {
         card.addView(info, LinearLayout.LayoutParams(0, wrap, 1f))
 
         val dotsBtn = ThreeDotsIcon(this).apply {
-            setOnClickListener { showCardMenu(this, file, isMain) }
+            setOnClickListener { showCardMenu(this, file, isMain, isStt) }
         }
         card.addView(dotsBtn, LinearLayout.LayoutParams(dp(44), dp(44)))
 
@@ -335,29 +359,40 @@ class ModelManagementActivity : Activity() {
         }
     }
 
-    private fun showCardMenu(anchor: View, file: File, isMain: Boolean) {
+    private fun showCardMenu(anchor: View, file: File, isMain: Boolean, isStt: Boolean) {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = pillDrawable(Color.rgb(30, 30, 34), Color.rgb(62, 62, 68), dp(14))
         }
 
         if (!isMain) {
-            box.addView(menuItem("Set as Main model", titleColor) {
+            box.addView(menuItem("Set as Main Chat model", titleColor) {
                 cardPopup?.dismiss()
                 GgufEngine.unload()
                 prefs.edit().putString(KEY_MAIN_MODEL, file.name).apply()
                 refreshModels()
             })
         }
+        if (!isStt) {
+            box.addView(menuItem("Set as Main Voice-to-Text (STT)", Color.rgb(138, 199, 255)) {
+                cardPopup?.dismiss()
+                prefs.edit().putString(KEY_MAIN_STT_MODEL, file.name).apply()
+                Toast.makeText(this, "Set as Main STT: ${file.nameWithoutExtension}", Toast.LENGTH_SHORT).show()
+                refreshModels()
+            })
+        }
         box.addView(menuItem("Rename model", titleColor) {
             cardPopup?.dismiss()
-            showRenameDialog(file, isMain)
+            showRenameDialog(file, isMain, isStt)
         })
         box.addView(menuItem("Delete model", Color.rgb(242, 138, 132)) {
             cardPopup?.dismiss()
             GgufEngine.unloadIfMatches(file.name)
             if (file.delete()) {
-                if (isMain) prefs.edit().remove(KEY_MAIN_MODEL).apply()
+                val ed = prefs.edit()
+                if (isMain) ed.remove(KEY_MAIN_MODEL)
+                if (isStt) ed.remove(KEY_MAIN_STT_MODEL)
+                ed.apply()
                 Toast.makeText(this, "Deleted ${file.nameWithoutExtension}", Toast.LENGTH_SHORT).show()
                 refreshModels()
             }
@@ -370,7 +405,7 @@ class ModelManagementActivity : Activity() {
         cardPopup = popup
     }
 
-    private fun showRenameDialog(file: File, isMain: Boolean) {
+    private fun showRenameDialog(file: File, isMain: Boolean, isStt: Boolean) {
         val input = EditText(this).apply {
             setText(file.nameWithoutExtension)
             setSelection(text.length)
@@ -401,9 +436,10 @@ class ModelManagementActivity : Activity() {
                 }
                 GgufEngine.unloadIfMatches(file.name)
                 if (file.renameTo(newFile)) {
-                    if (isMain) {
-                        prefs.edit().putString(KEY_MAIN_MODEL, newFile.name).apply()
-                    }
+                    val ed = prefs.edit()
+                    if (isMain) ed.putString(KEY_MAIN_MODEL, newFile.name)
+                    if (isStt) ed.putString(KEY_MAIN_STT_MODEL, newFile.name)
+                    ed.apply()
                     refreshModels()
                 } else {
                     Toast.makeText(this, "Could not rename model", Toast.LENGTH_SHORT).show()
@@ -441,6 +477,7 @@ class ModelManagementActivity : Activity() {
     companion object {
         private const val REQ_PICK_MODEL = 401
         const val KEY_MAIN_MODEL = "main_model"
+        const val KEY_MAIN_STT_MODEL = "main_stt_model"
     }
 }
 
