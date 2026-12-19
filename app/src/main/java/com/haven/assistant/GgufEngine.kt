@@ -206,25 +206,74 @@ object GgufEngine {
             }
         }
 
+        val isNemotron = lower.contains("nemotron") || lower.contains("bolt")
         val isGemma = lower.contains("gemma")
         val isQwen = lower.contains("qwen")
 
-        if (isGemma) {
+        if (isNemotron) {
+            // Nemotron 3.5 Bolt E2B / E4B: Gemma-4 based turn template with <turn|> stops
             val sb = StringBuilder()
+            val sysParts = mutableListOf<String>()
+            if (reasoningThinking) {
+                sysParts.add("Think step by step inside <think>...</think> tags before giving your final answer.")
+            }
             if (systemPrompt.isNotEmpty()) {
-                sb.append("<start_of_turn>user\n").append(systemPrompt).append("\n\n")
-                sb.append(userText.trim()).append("<end_of_turn>\n<start_of_turn>model\n")
+                sysParts.add(systemPrompt)
+            }
+            val sysHeader = sysParts.joinToString("\n\n")
+
+            if (cleanHistory.isEmpty()) {
+                sb.append("<|turn>user\n")
+                if (sysHeader.isNotEmpty()) sb.append(sysHeader).append("\n\n")
+                sb.append(userText.trim()).append("<turn|>\n<|turn>model\n")
             } else {
+                var firstUser = true
                 for ((role, msg) in cleanHistory) {
                     val tag = if (role == "assistant") "model" else "user"
-                    sb.append("<start_of_turn>").append(tag).append("\n").append(msg).append("<end_of_turn>\n")
+                    sb.append("<|turn>").append(tag).append("\n")
+                    if (firstUser && tag == "user" && sysHeader.isNotEmpty()) {
+                        sb.append(sysHeader).append("\n\n")
+                        firstUser = false
+                    }
+                    sb.append(msg).append("<turn|>\n")
+                }
+                sb.append("<|turn>user\n").append(userText.trim()).append("<turn|>\n<|turn>model\n")
+            }
+
+            if (reasoningThinking) {
+                sb.append("<think>\n")
+            }
+
+            return BuiltPrompt(
+                text = sb.toString(),
+                prefillThinkTag = reasoningThinking,
+                extraStops = listOf("<turn|>", "<end_of_turn>", "<|tool_response>", "<eos>")
+            )
+        }
+
+        if (isGemma) {
+            val sb = StringBuilder()
+            if (cleanHistory.isEmpty()) {
+                sb.append("<start_of_turn>user\n")
+                if (systemPrompt.isNotEmpty()) sb.append(systemPrompt).append("\n\n")
+                sb.append(userText.trim()).append("<end_of_turn>\n<start_of_turn>model\n")
+            } else {
+                var firstUser = true
+                for ((role, msg) in cleanHistory) {
+                    val tag = if (role == "assistant") "model" else "user"
+                    sb.append("<start_of_turn>").append(tag).append("\n")
+                    if (firstUser && tag == "user" && systemPrompt.isNotEmpty()) {
+                        sb.append(systemPrompt).append("\n\n")
+                        firstUser = false
+                    }
+                    sb.append(msg).append("<end_of_turn>\n")
                 }
                 sb.append("<start_of_turn>user\n").append(userText.trim()).append("<end_of_turn>\n<start_of_turn>model\n")
             }
             return BuiltPrompt(
                 text = sb.toString(),
                 prefillThinkTag = false,
-                extraStops = listOf("<end_of_turn>")
+                extraStops = listOf("<end_of_turn>", "<turn|>", "<eos>")
             )
         }
 
@@ -253,7 +302,7 @@ object GgufEngine {
         return BuiltPrompt(
             text = sb.toString(),
             prefillThinkTag = prefillThink,
-            extraStops = listOf("<|im_end|>", "<|endoftext|>")
+            extraStops = listOf("<|im_end|>", "<|endoftext|>", "<turn|>")
         )
     }
 

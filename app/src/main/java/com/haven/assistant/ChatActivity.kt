@@ -364,9 +364,9 @@ class ChatActivity : ComponentActivity() {
         inputField.setText("")
 
         addUserBubble(text)
-        val result = ToolEngine.handleInput(this, text)
 
-        if (result.unknown && GgufEngine.isMainModelGguf(this) && GgufEngine.isNativeAvailable()) {
+        // Messages typed inside ChatActivity go straight to the GGUF model (bypassing rule-based AI).
+        if (GgufEngine.isMainModelGguf(this) && GgufEngine.isNativeAvailable()) {
             if (isAssistantMode) {
                 ChatStore.appendAssistantHistory(this, "user", text)
             } else {
@@ -375,6 +375,8 @@ class ChatActivity : ComponentActivity() {
             runGgufReply(text)
             return
         }
+
+        val result = ToolEngine.handleInput(this, text)
 
         addAssistantCard(result)
         scrollToBottom()
