@@ -2,6 +2,8 @@ package com.haven.assistant
 
 import android.app.NotificationManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.text.format.DateFormat
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -335,6 +337,14 @@ object SafetyGate {
 
 object ToolEngine {
 
+    // Permanent label enforced by app code on every outgoing message (the model cannot remove it).
+    private const val AI_LABEL = "\n\n— Sent by Haven AI"
+
+    private fun withAiLabel(raw: String): String {
+        val clean = raw.trim()
+        return if (clean.endsWith("— Sent by Haven AI")) clean else "$clean$AI_LABEL"
+    }
+
     private const val MAX_LISTED = 8
     private const val TASK_HELP =
         "Try:\n- remind me to drink water in 10 minutes\n- remind me to study at 9 pm\n" +
@@ -377,7 +387,7 @@ object ToolEngine {
         if (!Prefs.isEnabled(context)) {
             return ToolResult(false, "SafetyGate: Assistant is switched off.", "Assistant is off. Reply was not sent.")
         }
-        val (ok, msg) = HavenNotificationListener.sendReply(draft.sender, draft.app, draft.text)
+        val (ok, msg) = HavenNotificationListener.sendReply(draft.sender, draft.app, withAiLabel(draft.text))
         CommandLog.add(context, "confirm_reply:${draft.sender}", "user_confirm", "reply_message", if (ok) "sent" else "failed")
         return ToolResult(
             ok = ok,
@@ -486,24 +496,48 @@ object ToolEngine {
                 ToolResult(true, "$baseThinking\n3. Read NotificationListener cache.", msg)
             }
             "reply_message" -> {
-                val text = cmd.params["text"].orEmpty()
-                val app = cmd.params["app"].orEmpty()
-                val match = HavenNotificationListener.findReplyTarget(cmd.target, app)
-                if (match == null) {
-                    val hint = if (!HavenNotificationListener.isPermissionGranted(context)) {
-                        "Notification Access is not enabled yet. Enable it in Assistant settings first."
-                    } else {
-                        "No recent replyable notification found from \"${cmd.target}\"."
-                    }
-                    ToolResult(false, "$baseThinking\n3. No RemoteInput target found.", hint)
+                val rawText = cmd.params["text"].orEmpty().trim()
+                val app = cmd.params["app"].orEmpty().trim().lowercase()
+                if (rawText.isEmpty()) {
+                    ToolResult(false, "$baseThinking\n3. Empty message text.", "What should I say to ${cmd.target}?")
                 } else {
-                    val draft = DraftReply(match.appLabel, match.sender, text)
-                    ToolResult(
-                        ok = true,
-                        thinking = "$baseThinking\n3. Draft Mode active: waiting for your confirmation before sending via RemoteInput.",
-                        answer = "Draft reply to ${match.sender} (${match.appLabel}):\n\"$text\"\n\nTap Send Reply to confirm.",
-                        draftReply = draft
-                    )
+                    val labeledText = withAiLabel(rawText)
+                    val match = HavenNotificationListener.findReplyTarget(cmd.target, app)
+                    if (match != null) {
+                        val (ok, msg) = HavenNotificationListener.sendReply(match.sender, match.appLabel, labeledText)
+                        val out = if (ok) {
+                            "Sent to ${match.sender} (${match.appLabel}):\n\"$labeledText\""
+                        } else {
+                            msg
+                        }
+                        ToolResult(ok, "$baseThinking\n3. Auto-sent via RemoteInput (permanent AI label added).", out)
+                    } else {
+                        // No active notification from this person: open pre-filled share/app intent
+                        val pkg = when (app) {
+                            "whatsapp" -> "com.whatsapp"
+                            "telegram" -> "org.telegram.messenger"
+                            "instagram" -> "com.instagram.android"
+                            else -> ""
+                        }
+                        try {
+                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, labeledText)
+                                if (pkg.isNotEmpty()) setPackage(pkg)
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            context.startActivity(sendIntent)
+                            val targetName = cmd.target.ifEmpty { "recipient" }
+                            ToolResult(
+                                ok = true,
+                                thinking = "$baseThinking\n3. No active notification for $targetName; opened pre-filled share intent with permanent AI label.",
+                                answer = "Opened ${app.ifEmpty { "your messaging app" }} with your message ready:\n\"$labeledText\""
+                            )
+                        } catch (_: Throwable) {
+                            val note = "Could not open ${app.ifEmpty { "messaging app" }} automatically (auto-sending without an active notification needs Accessibility)."
+                            ToolResult(false, "$baseThinking\n3. Failed to launch share intent.", note)
+                        }
+                    }
                 }
             }
             "add_task" -> addTask(context, cmd, tier, baseThinking)
