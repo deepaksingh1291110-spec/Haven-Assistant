@@ -64,6 +64,27 @@ class ChatActivity : ComponentActivity() {
     private var drawerOpen = false
     private var isAssistantMode = true
     private var currentSessionId: String? = null
+    // Model-only memory: stores clean user prompts + model's actual JSON/final answers
+    // (never <think>, never (stopped), never rule-based tool output strings).
+    private val modelHistory = mutableListOf<Pair<String, String>>()
+    private var pendingStoppedActions: View? = null
+
+    private fun clearPendingStoppedActions() {
+        pendingStoppedActions?.let { v ->
+            (v.parent as? ViewGroup)?.removeView(v)
+        }
+        pendingStoppedActions = null
+    }
+
+    private fun appendModelHistory(role: String, content: String) {
+        val clean = content.trim()
+        if (clean.isEmpty() || clean.equals("(stopped)", ignoreCase = true)) return
+        modelHistory.add(role to clean)
+        // Keep last 8 turns (16 entries) so prompt reading stays fast on mobile CPU
+        while (modelHistory.size > 16) {
+            modelHistory.removeAt(0)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -184,6 +205,8 @@ class ChatActivity : ComponentActivity() {
     private fun loadAssistantHistory() {
         isAssistantMode = true
         currentSessionId = null
+        modelHistory.clear()
+        pendingStoppedActions = null
         messagesColumn.removeAllViews()
 
         val saved = ChatStore.getAssistantHistory(this)
@@ -205,6 +228,8 @@ class ChatActivity : ComponentActivity() {
         val session = ChatStore.getSession(this, sessionId) ?: return
         isAssistantMode = false
         currentSessionId = session.id
+        modelHistory.clear()
+        pendingStoppedActions = null
         messagesColumn.removeAllViews()
 
         for (msg in session.messages) {
@@ -363,16 +388,13 @@ class ChatActivity : ComponentActivity() {
         }
         inputField.setText("")
 
-        addUserBubble(text)
+        // Sending a new message immediately removes Edit/Resend from any previous stopped reply
+        clearPendingStoppedActions()
+        val userBubbleView = addUserBubble(text)
 
         // Messages typed inside ChatActivity go straight to the GGUF model (bypassing rule-based AI).
         if (GgufEngine.isMainModelGguf(this) && GgufEngine.isNativeAvailable()) {
-            if (isAssistantMode) {
-                ChatStore.appendAssistantHistory(this, "user", text)
-            } else {
-                currentSessionId = ChatStore.appendToSession(this, currentSessionId, "user", text)
-            }
-            runGgufReply(text)
+            runGgufReply(text, userBubbleView)
             return
         }
 
@@ -484,7 +506,8 @@ class ChatActivity : ComponentActivity() {
         }
     }
 
-    private fun runGgufReply(userText: String) {
+    private fun runGgufReply(userText: String, userBubbleView: View) {
+        clearPendingStoppedActions()
         val maxW = (resources.displayMetrics.widthPixels * 0.88f).toInt()
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -556,9 +579,13 @@ class ChatActivity : ComponentActivity() {
 
         setGeneratingUi(true)
 
+        // Snapshot of clean prior turns (user + model's actual JSON/answer)
+        val priorHistory = modelHistory.toList()
+
         GgufEngine.generateAsync(
             context = this,
             userText = userText,
+            history = priorHistory,
             onStatus = { status ->
                 statusPill.text = status
                 metaText.text = status
@@ -604,7 +631,6 @@ class ChatActivity : ComponentActivity() {
                 if (parsed.hasThinking) {
                     thinkingContainer.visibility = View.VISIBLE
                     thinkingState.value = parsed.thinking
-                    // Auto-collapse thinking box once the final answer is ready
                     if (!stopped && parsed.answer.isNotEmpty() && !userToggledCollapse) {
                         thinkingBody.visibility = View.GONE
                         chevron.setExpanded(false)
@@ -629,26 +655,6 @@ class ChatActivity : ComponentActivity() {
                     answerState.value = "(stopped)"
                 }
 
-                // If the model drafted a message reply, show a confirm button before sending
-                toolResult?.draftReply?.let { draft ->
-                    val confirmBtn = TextView(this).apply {
-                        text = "Send Reply"
-                        textSize = 14f
-                        setTextColor(Color.BLACK)
-                        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                        gravity = Gravity.CENTER
-                        setPadding(dp(16), dp(9), dp(16), dp(9))
-                        background = pillDrawable(Color.rgb(110, 220, 140), Color.rgb(110, 220, 140), dp(16))
-                        setOnClickListener {
-                            isEnabled = false
-                            val sent = ToolEngine.executeConfirmedReply(this@ChatActivity, draft)
-                            answerState.value = sent.answer
-                            visibility = View.GONE
-                        }
-                    }
-                    card.addView(confirmBtn, LinearLayout.LayoutParams(wrap, wrap).apply { topMargin = dp(10) })
-                }
-
                 if (stats != null && stats.tokensPerSec > 0.0) {
                     val pp = String.format(java.util.Locale.US, "%.0f", stats.promptMs)
                     val tps = String.format(java.util.Locale.US, "%.1f", stats.tokensPerSec)
@@ -668,20 +674,68 @@ class ChatActivity : ComponentActivity() {
                     stats
                 )
 
-                // Save ONLY clean final answer (no <think> block, never stopped or unconfirmed draft replies)
-                if (!stopped && finalDisplay.isNotEmpty() && toolResult?.draftReply == null) {
+                if (stopped) {
+                    // Show Edit + Resend ONLY on the latest stopped message
+                    val actionsRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        setPadding(0, dp(10), 0, 0)
+                    }
+                    val editBtn = TextView(this).apply {
+                        text = "Edit"
+                        textSize = 13f
+                        setTextColor(titleColor)
+                        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                        setPadding(dp(16), dp(7), dp(16), dp(7))
+                        background = pillDrawable(Color.rgb(34, 34, 40), Color.rgb(66, 66, 74), dp(16))
+                        setOnClickListener {
+                            clearPendingStoppedActions()
+                            messagesColumn.removeView(card)
+                            messagesColumn.removeView(userBubbleView)
+                            inputField.setText(userText)
+                            inputField.setSelection(userText.length)
+                            inputField.requestFocus()
+                            val imm = getSystemService(InputMethodManager::class.java)
+                            imm?.showSoftInput(inputField, InputMethodManager.SHOW_IMPLICIT)
+                        }
+                    }
+                    val resendBtn = TextView(this).apply {
+                        text = "Resend"
+                        textSize = 13f
+                        setTextColor(Color.BLACK)
+                        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                        setPadding(dp(16), dp(7), dp(16), dp(7))
+                        background = pillDrawable(Color.rgb(110, 220, 140), Color.rgb(110, 220, 140), dp(16))
+                        setOnClickListener {
+                            clearPendingStoppedActions()
+                            messagesColumn.removeView(card)
+                            runGgufReply(userText, userBubbleView)
+                        }
+                    }
+                    actionsRow.addView(editBtn, LinearLayout.LayoutParams(wrap, wrap).apply { rightMargin = dp(8) })
+                    actionsRow.addView(resendBtn, LinearLayout.LayoutParams(wrap, wrap))
+                    card.addView(actionsRow, LinearLayout.LayoutParams(wrap, wrap))
+                    pendingStoppedActions = actionsRow
+                } else if (finalDisplay.isNotEmpty()) {
+                    // Save ONLY completed turns:
+                    // 1. Screen history (ChatStore) stores the human-readable result.
                     if (isAssistantMode) {
+                        ChatStore.appendAssistantHistory(this, "user", userText)
                         ChatStore.appendAssistantHistory(this, "assistant", finalDisplay)
                     } else {
+                        currentSessionId = ChatStore.appendToSession(this, currentSessionId, "user", userText)
                         currentSessionId = ChatStore.appendToSession(this, currentSessionId, "assistant", finalDisplay)
                     }
+                    // 2. Model memory (modelHistory) stores the model's ACTUAL JSON / final answer
+                    //    (never <think>, never (stopped), never rule-based output strings).
+                    appendModelHistory("user", userText)
+                    appendModelHistory("assistant", cleanAnswer)
                 }
                 scrollToBottom()
             }
         )
     }
 
-    private fun addUserBubble(text: String) {
+    private fun addUserBubble(text: String): View {
         val row = FrameLayout(this)
         val maxW = (resources.displayMetrics.widthPixels * 0.78f).toInt()
         val bubble = TextView(this).apply {
@@ -696,6 +750,7 @@ class ChatActivity : ComponentActivity() {
         params.bottomMargin = dp(14)
         row.addView(bubble, params)
         messagesColumn.addView(row, LinearLayout.LayoutParams(match, wrap))
+        return row
     }
 
     // Stored messages omit the thinking box since thinking is not saved to disk.
