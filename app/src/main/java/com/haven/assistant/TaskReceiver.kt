@@ -51,11 +51,12 @@ class TaskReceiver : BroadcastReceiver() {
             CommandLog.add(context, "", "scheduler", "reminder: ${task.title}", "skipped: assistant off")
             return
         }
-        val shown = showNotification(context, updated)
+        val actionNote = runTaskAction(context, updated)
+        val shown = showNotification(context, updated, actionNote)
         if (shown) startVibration(context)
         CommandLog.add(
             context, "", "scheduler", "reminder: ${task.title}",
-            if (shown) "ok" else "failed: notifications off"
+            if (shown) (actionNote ?: "ok") else "failed: notifications off"
         )
     }
 
@@ -85,7 +86,7 @@ class TaskReceiver : BroadcastReceiver() {
         CommandLog.add(context, "", "scheduler", "snoozed: ${task.title}", "ok")
     }
 
-    private fun showNotification(context: Context, task: Task): Boolean {
+    private fun showNotification(context: Context, task: Task, actionNote: String? = null): Boolean {
         val nm = context.getSystemService(NotificationManager::class.java)
         if (!nm.areNotificationsEnabled()) return false
 
@@ -100,7 +101,7 @@ class TaskReceiver : BroadcastReceiver() {
         val notification = Notification.Builder(context, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_popup_reminder)
             .setContentTitle(task.title.ifBlank { "Reminder" })
-            .setContentText("Haven reminder")
+            .setContentText(actionNote?.take(120) ?: "Haven reminder")
             .setCategory(Notification.CATEGORY_REMINDER)
             .setAutoCancel(true)
             .setContentIntent(open)
@@ -170,6 +171,16 @@ class TaskReceiver : BroadcastReceiver() {
         private const val PAUSE_MS = 400L
 
         // Public so TasksActivity can stop the buzzing when the user opens the Tasks screen.
+        // Runs a task's optional assistant command through the exact same SafetyGate as voice/chat.
+        fun runTaskAction(context: Context, task: Task): String? {
+            val cmd = task.actionCommand.trim()
+            if (cmd.isEmpty()) return null
+            if (!Prefs.isEnabled(context)) return "Skipped: assistant is off."
+            val tier = if (task.createdBy.equals("friend", ignoreCase = true)) SpeakerTier.FRIEND else SpeakerTier.OWNER
+            val res = ToolEngine.handleInput(context, cmd, tier)
+            return res.answer
+        }
+
         fun stopVibration(context: Context) {
             try {
                 context.getSystemService(VibratorManager::class.java)?.defaultVibrator?.cancel()

@@ -19,7 +19,10 @@ data class Task(
     val done: Boolean = false,
     val snoozeUntilMillis: Long = 0L,
     val createdBy: String = "owner",
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    // Stage 3: optional assistant command to run when fired (goes through SafetyGate), and trigger type.
+    val actionCommand: String = "",
+    val triggerType: String = TaskStore.TRIGGER_TIME
 )
 
 // Saves tasks as JSON in app-private storage so nothing leaves the phone.
@@ -28,6 +31,12 @@ object TaskStore {
     const val REPEAT_NONE = "none"
     const val REPEAT_DAILY = "daily"
     const val REPEAT_WEEKLY = "weekly"
+
+    const val TRIGGER_TIME = "time"
+    const val TRIGGER_CHARGING_ON = "charging_on"
+    const val TRIGGER_CHARGING_OFF = "charging_off"
+    const val TRIGGER_WIFI_ON = "wifi_on"
+    const val TRIGGER_WIFI_OFF = "wifi_off"
 
     private const val FILE = "tasks.json"
     private const val TMP_FILE = "tasks.json.tmp"
@@ -106,7 +115,9 @@ object TaskStore {
             done = o.optBoolean("done", false),
             snoozeUntilMillis = o.optLong("snoozeUntil", 0L),
             createdBy = o.optString("createdBy", "owner"),
-            createdAt = o.optLong("createdAt", 0L)
+            createdAt = o.optLong("createdAt", 0L),
+            actionCommand = o.optString("actionCommand", ""),
+            triggerType = o.optString("triggerType", TRIGGER_TIME)
         )
     }
 
@@ -125,5 +136,7 @@ object TaskStore {
             .put("snoozeUntil", t.snoozeUntilMillis)
             .put("createdBy", t.createdBy)
             .put("createdAt", t.createdAt)
+            .put("actionCommand", t.actionCommand)
+            .put("triggerType", t.triggerType)
     }
 }

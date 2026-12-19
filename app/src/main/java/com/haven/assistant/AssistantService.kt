@@ -19,6 +19,7 @@ class AssistantService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             Prefs.setEnabled(this, false)
+            TriggerMonitor.stop(this)
             CommandLog.add(this, "", "system", "stop from notification", "ok")
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -30,12 +31,14 @@ class AssistantService : Service() {
         } else {
             startForeground(ID, notification())
         }
+        TriggerMonitor.start(this)
         if (!running) CommandLog.add(this, "", "system", "service start", "ok")
         running = true
         return START_STICKY
     }
 
     override fun onDestroy() {
+        TriggerMonitor.stop(this)
         running = false
         super.onDestroy()
     }
