@@ -18,6 +18,11 @@ jobs:
           rm -rf app/src/main/cpp/llama.cpp
           git clone --depth 1 --branch v1.1.1 https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
 
+      - name: Clone whisper.cpp (offline STT build source)
+        run: |
+          rm -rf app/src/main/cpp/whisper.cpp
+          git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git app/src/main/cpp/whisper.cpp
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
