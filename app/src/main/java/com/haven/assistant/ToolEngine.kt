@@ -32,7 +32,10 @@ data class ToolResult(
     val thinking: String,
     val answer: String,
     val draftReply: DraftReply? = null,
-    val unknown: Boolean = false
+    val unknown: Boolean = false,
+    val action: String = "",
+    val modelJson: String = "",
+    val skipModelFollowup: Boolean = false
 )
 
 // Phase 4: Fast rules layer (if/else + patterns). Returns "unknown" when no rule matches so a model can take over later.
@@ -445,13 +448,21 @@ object ToolEngine {
             return ToolResult(
                 ok = false,
                 thinking = "1. Layer: gguf\n2. Parsed: $action ($target)\n3. SafetyGate: $blockReason",
-                answer = blockReason
+                answer = blockReason,
+                action = action,
+                modelJson = jsonText,
+                skipModelFollowup = true
             )
         }
 
         val result = dispatch(context, cmd, tier)
         CommandLog.add(context, userInput, "gguf", action, if (result.ok) "ok" else "failed")
-        return result
+        val skipFollowup = action == "reply_message" || result.draftReply != null
+        return result.copy(
+            action = action,
+            modelJson = jsonText,
+            skipModelFollowup = skipFollowup
+        )
     }
 
     private fun dispatch(context: Context, cmd: Command, tier: SpeakerTier): ToolResult {

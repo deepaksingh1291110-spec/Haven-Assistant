@@ -680,6 +680,207 @@ class ChatActivity : ComponentActivity() {
                 } else {
                     null
                 }
+
+                // Pass 2: feed tool output back to the model in the SAME bubble (skipped for reply_message / blocked / drafts).
+                if (!stopped && toolResult != null && !toolResult.skipModelFollowup) {
+                    val toolJsonDisplay = toolResult.modelJson.ifEmpty { cleanAnswer }
+                    val pass1ThinkingBlock = buildString {
+                        if (parsed.hasThinking && parsed.thinking.isNotBlank()) {
+                            append(parsed.thinking.trim())
+                            append("\n\n")
+                        }
+                        append("Tool call:\n```json\n")
+                        append(toolJsonDisplay)
+                        append("\n```")
+                    }
+
+                    thinkingContainer.visibility = View.VISIBLE
+                    thinkingState.value = pass1ThinkingBlock
+                    answerView.visibility = View.GONE
+                    answerState.value = ""
+
+                    val pass2Live = StringBuilder()
+                    setGeneratingUi(true)
+                    metaText.text = "Reading tool output..."
+
+                    GgufEngine.generateAsync(
+                        context = this,
+                        userText = userText,
+                        history = priorHistory,
+                        toolFollowup = GgufEngine.ToolFollowup(
+                            pass1RawReply = fullReply,
+                            toolOutput = toolResult.answer
+                        ),
+                        onStatus = { status ->
+                            statusPill.text = status
+                            metaText.text = status
+                        },
+                        onToken = { piece ->
+                            pass2Live.append(piece)
+                            val p2 = splitThinking(pass2Live.toString())
+                            if (p2.hasThinking && p2.thinking.isNotBlank()) {
+                                thinkingState.value = "$pass1ThinkingBlock\n\n${p2.thinking}"
+                            }
+                            if (p2.answer.isNotEmpty()) {
+                                answerView.visibility = View.VISIBLE
+                                answerState.value = p2.answer
+                            } else if (!p2.hasThinking && pass2Live.isNotEmpty()) {
+                                answerView.visibility = View.VISIBLE
+                                answerState.value = pass2Live.toString()
+                            }
+                            scrollToBottom()
+                        },
+                        onComplete = { fullReply2, stats2, error2 ->
+                            setGeneratingUi(false)
+                            statusPill.text = readyStatusLabel()
+
+                            val p2 = splitThinking(fullReply2)
+                            val stopped2 = stats2?.stopped == true
+
+                            if (error2 != null) {
+                                thinkingState.value = pass1ThinkingBlock
+                                if (!userToggledCollapse) {
+                                    thinkingBody.visibility = View.GONE
+                                    chevron.setExpanded(false)
+                                }
+                                answerView.visibility = View.VISIBLE
+                                answerState.value = toolResult.answer
+                                metaText.text = error2
+                                CommandLog.addGguf(this, userText, "tool_followup", "error", stats2)
+                                scrollToBottom()
+                                return@generateAsync
+                            }
+
+                            thinkingState.value = if (p2.hasThinking && p2.thinking.isNotBlank()) {
+                                "$pass1ThinkingBlock\n\n${p2.thinking}"
+                            } else {
+                                pass1ThinkingBlock
+                            }
+
+                            val cleanAnswer2 = p2.answer.trim()
+                            val finalAnswer2 = when {
+                                cleanAnswer2.isNotEmpty() -> cleanAnswer2
+                                stopped2 -> ""
+                                else -> toolResult.answer
+                            }
+
+                            if (!stopped2 && finalAnswer2.isNotEmpty() && !userToggledCollapse) {
+                                thinkingBody.visibility = View.GONE
+                                chevron.setExpanded(false)
+                            }
+
+                            if (finalAnswer2.isNotEmpty()) {
+                                answerView.visibility = View.VISIBLE
+                                answerState.value = finalAnswer2
+                            } else if (stopped2) {
+                                answerView.visibility = View.VISIBLE
+                                answerState.value = "(stopped)"
+                            }
+
+                            if (stats2 != null && stats2.tokensPerSec > 0.0) {
+                                val pp = String.format(java.util.Locale.US, "%.0f", stats2.promptMs)
+                                val tps = String.format(java.util.Locale.US, "%.1f", stats2.tokensPerSec)
+                                val stateTag = if (stopped2) " (stopped)" else ""
+                                metaText.text = "${stats2.modelName} • ${pp}ms pp • ${tps} tok/s$stateTag"
+                            } else if (stopped2) {
+                                metaText.text = "Stopped"
+                            } else {
+                                metaText.text = "Done"
+                            }
+
+                            CommandLog.addGguf(
+                                this,
+                                userText,
+                                "tool_followup",
+                                if (stopped2) "stopped" else "ok",
+                                stats2
+                            )
+
+                            if (stopped2) {
+                                val actionsRow = LinearLayout(this).apply {
+                                    orientation = LinearLayout.HORIZONTAL
+                                    setPadding(0, dp(10), 0, 0)
+                                }
+                                val editBtn = TextView(this).apply {
+                                    text = "Edit"
+                                    textSize = 13f
+                                    setTextColor(titleColor)
+                                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                                    setPadding(dp(16), dp(7), dp(16), dp(7))
+                                    background = pillDrawable(Color.rgb(34, 34, 40), Color.rgb(66, 66, 74), dp(16))
+                                    setOnClickListener {
+                                        clearPendingStoppedActions()
+                                        messagesColumn.removeView(card)
+                                        messagesColumn.removeView(userBubbleView)
+                                        inputField.setText(userText)
+                                        inputField.setSelection(userText.length)
+                                        inputField.requestFocus()
+                                        val imm = getSystemService(InputMethodManager::class.java)
+                                        imm?.showSoftInput(inputField, InputMethodManager.SHOW_IMPLICIT)
+                                    }
+                                }
+                                val resendBtn = TextView(this).apply {
+                                    text = "Resend"
+                                    textSize = 13f
+                                    setTextColor(Color.BLACK)
+                                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                                    setPadding(dp(16), dp(7), dp(16), dp(7))
+                                    background = pillDrawable(Color.rgb(110, 220, 140), Color.rgb(110, 220, 140), dp(16))
+                                    setOnClickListener {
+                                        clearPendingStoppedActions()
+                                        messagesColumn.removeView(card)
+                                        runGgufReply(userText, userBubbleView)
+                                    }
+                                }
+                                actionsRow.addView(editBtn, LinearLayout.LayoutParams(wrap, wrap).apply { rightMargin = dp(8) })
+                                actionsRow.addView(resendBtn, LinearLayout.LayoutParams(wrap, wrap))
+                                card.addView(actionsRow, LinearLayout.LayoutParams(wrap, wrap))
+                                pendingStoppedActions = actionsRow
+                            } else if (finalAnswer2.isNotEmpty()) {
+                                // Save ONLY question + final answer (skip <think> and skip Pass 1 JSON).
+                                if (isAssistantMode) {
+                                    ChatStore.appendAssistantHistory(
+                                        this,
+                                        "user",
+                                        userText,
+                                        source = ChatStore.SOURCE_MODEL,
+                                        modelText = userText
+                                    )
+                                    ChatStore.appendAssistantHistory(
+                                        this,
+                                        "assistant",
+                                        finalAnswer2,
+                                        source = ChatStore.SOURCE_MODEL,
+                                        modelText = finalAnswer2
+                                    )
+                                } else {
+                                    currentSessionId = ChatStore.appendToSession(
+                                        this,
+                                        currentSessionId,
+                                        "user",
+                                        userText,
+                                        source = ChatStore.SOURCE_MODEL,
+                                        modelText = userText
+                                    )
+                                    currentSessionId = ChatStore.appendToSession(
+                                        this,
+                                        currentSessionId,
+                                        "assistant",
+                                        finalAnswer2,
+                                        source = ChatStore.SOURCE_MODEL,
+                                        modelText = finalAnswer2
+                                    )
+                                }
+                                appendModelHistory("user", userText)
+                                appendModelHistory("assistant", finalAnswer2)
+                            }
+                            scrollToBottom()
+                        }
+                    )
+                    scrollToBottom()
+                    return@generateAsync
+                }
+
                 val finalDisplay = toolResult?.answer ?: cleanAnswer
 
                 if (finalDisplay.isNotEmpty()) {
