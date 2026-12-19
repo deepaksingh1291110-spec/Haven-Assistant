@@ -8,6 +8,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import java.util.Locale
 
 // Phase 8: Hands-free auto-reply manager for incoming WhatsApp, Telegram, and Instagram notifications.
@@ -33,6 +34,13 @@ object AutoReplyManager {
 
     private const val CHANNEL_ID = "haven_model_status"
     private const val NOTIF_ID = 9042
+
+    private const val WAKE_LOCK_TAG = "HavenAssistant:AutoReplyWake"
+    private const val DEBOUNCE_WAKE_TIMEOUT_MS = 15_000L
+    private const val GENERATE_WAKE_TIMEOUT_MS = 90_000L
+
+    @Volatile
+    private var wakeLock: PowerManager.WakeLock? = null
 
     private val handler = Handler(Looper.getMainLooper())
     private val pendingBuffers = mutableMapOf<String, MutableList<String>>()
@@ -103,6 +111,7 @@ object AutoReplyManager {
                 }
             }
             pendingRunnables[key] = task
+            acquireWakeLock(appCtx, DEBOUNCE_WAKE_TIMEOUT_MS)
             handler.postDelayed(task, DEBOUNCE_MS)
         }
     }
@@ -119,6 +128,35 @@ object AutoReplyManager {
     @Synchronized
     private fun recordSent(appKey: String) {
         replyTimestamps.add(appKey to System.currentTimeMillis())
+    }
+
+    @Synchronized
+    private fun acquireWakeLock(context: Context, timeoutMs: Long) {
+        try {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            val existing = wakeLock
+            if (existing == null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
+                    setReferenceCounted(false)
+                }
+            }
+            wakeLock?.let { wl ->
+                if (wl.isHeld) wl.release()
+                wl.acquire(timeoutMs)
+            }
+        } catch (_: Throwable) {
+            // Safe no-op if WAKE_LOCK permission is missing
+        }
+    }
+
+    @Synchronized
+    private fun releaseWakeLock() {
+        try {
+            wakeLock?.let { wl ->
+                if (wl.isHeld) wl.release()
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     private fun ensureStatusChannel(context: Context) {
@@ -180,8 +218,14 @@ object AutoReplyManager {
         incomingMessages: String,
         retryCount: Int
     ) {
-        if (!isEnabled(context)) return
-        if (!hasRateBudget(appKey)) return
+        if (!isEnabled(context)) {
+            releaseWakeLock()
+            return
+        }
+        if (!hasRateBudget(appKey)) {
+            releaseWakeLock()
+            return
+        }
 
         // Wait & retry cleanly if the model is busy with an active chat
         if (GgufEngine.isGenerating()) {
@@ -192,10 +236,12 @@ object AutoReplyManager {
                     "Queued $sender ($appLabel) until current reply finishes",
                     ongoing = true
                 )
+                acquireWakeLock(context, BUSY_RETRY_MS + 10_000L)
                 handler.postDelayed({
                     generateAndSend(context, appKey, appLabel, sender, incomingMessages, retryCount + 1)
                 }, BUSY_RETRY_MS)
             } else {
+                releaseWakeLock()
                 showModelNotification(
                     context,
                     "Auto-reply skipped",
@@ -207,6 +253,7 @@ object AutoReplyManager {
             return
         }
 
+        acquireWakeLock(context, GENERATE_WAKE_TIMEOUT_MS)
         val targetInfo = "Replying to $sender ($appLabel)"
         showModelNotification(context, "${GgufEngine.getModelShortName(context)} • Starting...", targetInfo, ongoing = true)
 
@@ -229,6 +276,7 @@ object AutoReplyManager {
             },
             onToken = { },
             onComplete = { fullReply, stats, error ->
+                releaseWakeLock()
                 val historyPrompt = "[$appLabel] $sender:\n$incomingMessages"
 
                 if (error != null) {
