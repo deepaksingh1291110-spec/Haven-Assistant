@@ -77,3 +77,34 @@ target_link_libraries(haven_gguf PRIVATE
 target_link_options(haven_gguf PRIVATE
     "-Wl,-z,max-page-size=16384"
 )
+
+# Optional: whisper.cpp offline STT engine (reuses llama.cpp's ggml to avoid duplicate targets)
+set(WHISPER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/whisper.cpp" CACHE PATH "Path to whisper.cpp")
+if(EXISTS "${WHISPER_DIR}/src/whisper.cpp")
+    add_library(haven_whisper SHARED
+        whisper_jni.cpp
+        "${WHISPER_DIR}/src/whisper.cpp"
+    )
+
+    target_include_directories(haven_whisper PRIVATE
+        "${WHISPER_DIR}/include"
+        "${WHISPER_DIR}/src"
+        "${LLAMA_DIR}/ggml/include"
+    )
+
+    target_compile_definitions(haven_whisper PRIVATE
+        WHISPER_VERSION="1.7"
+    )
+
+    target_link_libraries(haven_whisper PRIVATE
+        ggml
+        android
+        log
+    )
+
+    target_link_options(haven_whisper PRIVATE
+        "-Wl,-z,max-page-size=16384"
+    )
+else()
+    message(WARNING "whisper.cpp not found at ${WHISPER_DIR}; building without haven_whisper STT library.")
+endif()
