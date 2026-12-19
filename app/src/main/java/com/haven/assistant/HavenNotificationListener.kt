@@ -5,7 +5,9 @@ import android.app.RemoteInput
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
+import android.os.Parcelable
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
@@ -14,6 +16,7 @@ import java.util.Date
 import java.util.Locale
 
 // Phase 8: Captures incoming WhatsApp, Telegram, and Instagram messages and sends confirmed RemoteInput replies.
+// Uses Notification.EXTRA_MESSAGES timestamps to distinguish fake notification re-posts from real repeated texts.
 class HavenNotificationListener : NotificationListenerService() {
 
     override fun onListenerConnected() {
@@ -34,9 +37,13 @@ class HavenNotificationListener : NotificationListenerService() {
         if (extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false)) return
 
         val sender = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
-        val text = (extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
+        val fallbackText = (extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
             ?: extras.getCharSequence(Notification.EXTRA_TEXT))?.toString()?.trim().orEmpty()
-        if (sender.isEmpty() || text.isEmpty()) return
+        if (sender.isEmpty()) return
+
+        val fallbackTime = if (n.`when` > 0L) n.`when` else sbn.postTime
+        val (text, msgTime, hasExactTime) = extractLatestMessage(extras, fallbackText, fallbackTime)
+        if (text.isEmpty()) return
 
         val replyAction = n.actions?.firstOrNull { !it.remoteInputs.isNullOrEmpty() }
         val captured = CapturedMessage(
@@ -44,11 +51,38 @@ class HavenNotificationListener : NotificationListenerService() {
             appLabel = appInfo.second,
             sender = sender,
             text = text,
-            timestamp = sbn.postTime,
+            timestamp = msgTime,
             replyAction = replyAction
         )
-        recordMessage(captured)
-        AutoReplyManager.onIncomingMessage(applicationContext, captured)
+        // Only forward genuinely new messages to AutoReplyManager (blocks fake duplicate re-posts like "Bolo\nBolo").
+        if (recordMessage(captured, hasExactTime)) {
+            AutoReplyManager.onIncomingMessage(applicationContext, captured)
+        }
+    }
+
+    private fun extractLatestMessage(
+        extras: Bundle,
+        fallbackText: String,
+        fallbackTime: Long
+    ): Triple<String, Long, Boolean> {
+        val rawMsgs: Array<Parcelable>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            extras.getParcelableArray(Notification.EXTRA_MESSAGES, Parcelable::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+        }
+
+        if (!rawMsgs.isNullOrEmpty()) {
+            val lastBundle = rawMsgs.lastOrNull() as? Bundle
+            if (lastBundle != null) {
+                val msgText = lastBundle.getCharSequence("text")?.toString()?.trim().orEmpty()
+                val msgTime = lastBundle.getLong("time", 0L)
+                if (msgText.isNotEmpty() && msgTime > 0L) {
+                    return Triple(msgText, msgTime, true)
+                }
+            }
+        }
+        return Triple(fallbackText, fallbackTime, false)
     }
 
     data class CapturedMessage(
@@ -62,6 +96,8 @@ class HavenNotificationListener : NotificationListenerService() {
 
     companion object {
         private const val MAX_CACHE = 30
+        private const val MAX_SEEN_FINGERPRINTS = 120
+        private const val FALLBACK_DEDUP_WINDOW_MS = 2_500L
         private const val MAX_PER_MIN = 2
         private const val MAX_PER_DAY_PER_APP = 25
 
@@ -69,6 +105,8 @@ class HavenNotificationListener : NotificationListenerService() {
         private var appContext: Context? = null
 
         private val messages = ArrayDeque<CapturedMessage>()
+        private val seenFingerprints = LinkedHashSet<String>()
+        private val lastFallbackSeen = mutableMapOf<String, Long>()
         private val replyTimestamps = mutableListOf<Pair<String, Long>>()
 
         private val supportedApps = mapOf(
@@ -85,16 +123,46 @@ class HavenNotificationListener : NotificationListenerService() {
             return enabled?.split(":")?.any { it.equals(flat, ignoreCase = true) } == true
         }
 
+        // Returns true if this is a genuinely new message, false if it is a duplicate notification update.
         @Synchronized
-        private fun recordMessage(msg: CapturedMessage) {
-            val last = messages.firstOrNull()
-            if (last != null && last.sender == msg.sender && last.text == msg.text && last.appKey == msg.appKey) {
-                return
+        private fun recordMessage(msg: CapturedMessage, hasExactTime: Boolean): Boolean {
+            val lowerSender = msg.sender.lowercase(Locale.ROOT)
+            val contentKey = "${msg.appKey}|$lowerSender|${msg.text}"
+            val fingerprint = "$contentKey|${msg.timestamp}"
+
+            // 1. Exact duplicate (same app + sender + text + message timestamp) = fake re-post
+            if (seenFingerprints.contains(fingerprint)) {
+                return false
             }
+
+            // 2. Fallback window when EXTRA_MESSAGES is missing (prevents rapid badge/heads-up re-posts)
+            val now = System.currentTimeMillis()
+            if (!hasExactTime) {
+                val prevAt = lastFallbackSeen[contentKey]
+                if (prevAt != null && (now - prevAt) < FALLBACK_DEDUP_WINDOW_MS) {
+                    return false
+                }
+                lastFallbackSeen[contentKey] = now
+                if (lastFallbackSeen.size > MAX_SEEN_FINGERPRINTS) {
+                    val oldestKey = lastFallbackSeen.entries.minByOrNull { it.value }?.key
+                    if (oldestKey != null) lastFallbackSeen.remove(oldestKey)
+                }
+            }
+
+            seenFingerprints.add(fingerprint)
+            while (seenFingerprints.size > MAX_SEEN_FINGERPRINTS) {
+                val it = seenFingerprints.iterator()
+                if (it.hasNext()) {
+                    it.next()
+                    it.remove()
+                }
+            }
+
             messages.addFirst(msg)
             while (messages.size > MAX_CACHE) {
                 messages.removeLast()
             }
+            return true
         }
 
         @Synchronized

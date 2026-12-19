@@ -80,8 +80,8 @@ class ChatActivity : ComponentActivity() {
         val clean = content.trim()
         if (clean.isEmpty() || clean.equals("(stopped)", ignoreCase = true)) return
         modelHistory.add(role to clean)
-        // Keep last 8 turns (16 entries) so prompt reading stays fast on mobile CPU
-        while (modelHistory.size > 16) {
+        // Keep only the last 10 model messages (never rule-based AI answers)
+        while (modelHistory.size > ChatStore.DEFAULT_MODEL_HISTORY_LIMIT) {
             modelHistory.removeAt(0)
         }
     }
@@ -172,6 +172,8 @@ class ChatActivity : ComponentActivity() {
             onNewChat = {
                 isAssistantMode = false
                 currentSessionId = null
+                modelHistory.clear()
+                pendingStoppedActions = null
                 messagesColumn.removeAllViews()
                 closeDrawer()
             }
@@ -206,6 +208,7 @@ class ChatActivity : ComponentActivity() {
         isAssistantMode = true
         currentSessionId = null
         modelHistory.clear()
+        modelHistory.addAll(ChatStore.getModelHistory(this, isAssistantMode = true, sessionId = null))
         pendingStoppedActions = null
         messagesColumn.removeAllViews()
 
@@ -229,6 +232,7 @@ class ChatActivity : ComponentActivity() {
         isAssistantMode = false
         currentSessionId = session.id
         modelHistory.clear()
+        modelHistory.addAll(ChatStore.getModelHistory(this, isAssistantMode = false, sessionId = session.id))
         pendingStoppedActions = null
         messagesColumn.removeAllViews()
 
@@ -388,6 +392,12 @@ class ChatActivity : ComponentActivity() {
         }
         inputField.setText("")
 
+        // Special command: delete all the history of this chat
+        if (isDeleteChatCommand(text)) {
+            handleDeleteCurrentChat()
+            return
+        }
+
         // Sending a new message immediately removes Edit/Resend from any previous stopped reply
         clearPendingStoppedActions()
         val userBubbleView = addUserBubble(text)
@@ -403,18 +413,43 @@ class ChatActivity : ComponentActivity() {
         addAssistantCard(result)
         scrollToBottom()
 
-        // Persist clean user + final assistant text only (never thinking, never stopped/draft prompts).
+        // Persist rule-based AI turns tagged as SOURCE_RULES (shown in History, never fed to the GGUF model).
         if (isAssistantMode) {
-            ChatStore.appendAssistantHistory(this, "user", text)
+            ChatStore.appendAssistantHistory(this, "user", text, source = ChatStore.SOURCE_RULES)
             if (result.draftReply == null) {
-                ChatStore.appendAssistantHistory(this, "assistant", result.answer)
+                ChatStore.appendAssistantHistory(this, "assistant", result.answer, source = ChatStore.SOURCE_RULES)
             }
         } else {
-            currentSessionId = ChatStore.appendToSession(this, currentSessionId, "user", text)
+            currentSessionId = ChatStore.appendToSession(this, currentSessionId, "user", text, source = ChatStore.SOURCE_RULES)
             if (result.draftReply == null) {
-                currentSessionId = ChatStore.appendToSession(this, currentSessionId, "assistant", result.answer)
+                currentSessionId = ChatStore.appendToSession(this, currentSessionId, "assistant", result.answer, source = ChatStore.SOURCE_RULES)
             }
         }
+    }
+
+    private fun isDeleteChatCommand(text: String): Boolean {
+        val normalized = text.trim().trimEnd('.', '!', '?').replace(Regex("""\s+"""), " ").lowercase(java.util.Locale.ROOT)
+        return normalized == "delete all the history of this chat"
+    }
+
+    private fun handleDeleteCurrentChat() {
+        clearPendingStoppedActions()
+        modelHistory.clear()
+        messagesColumn.removeAllViews()
+
+        if (isAssistantMode) {
+            // Stay in Haven Assistant's History — simply clear all history without opening a new chat.
+            ChatStore.clearAssistantHistory(this)
+            addStoredAssistantBubble("Haven Assistant's history has been cleared.")
+        } else {
+            // Delete the user-created chat completely and drop the user into a fresh New chat.
+            currentSessionId?.let { id ->
+                ChatStore.deleteSession(this, id)
+            }
+            currentSessionId = null
+            drawer.setSessions(ChatStore.listSessions(this), null)
+        }
+        scrollToBottom()
     }
 
     private data class SplitReply(
@@ -719,11 +754,37 @@ class ChatActivity : ComponentActivity() {
                     // Save ONLY completed turns:
                     // 1. Screen history (ChatStore) stores the human-readable result.
                     if (isAssistantMode) {
-                        ChatStore.appendAssistantHistory(this, "user", userText)
-                        ChatStore.appendAssistantHistory(this, "assistant", finalDisplay)
+                        ChatStore.appendAssistantHistory(
+                            this,
+                            "user",
+                            userText,
+                            source = ChatStore.SOURCE_MODEL,
+                            modelText = userText
+                        )
+                        ChatStore.appendAssistantHistory(
+                            this,
+                            "assistant",
+                            finalDisplay,
+                            source = ChatStore.SOURCE_MODEL,
+                            modelText = cleanAnswer
+                        )
                     } else {
-                        currentSessionId = ChatStore.appendToSession(this, currentSessionId, "user", userText)
-                        currentSessionId = ChatStore.appendToSession(this, currentSessionId, "assistant", finalDisplay)
+                        currentSessionId = ChatStore.appendToSession(
+                            this,
+                            currentSessionId,
+                            "user",
+                            userText,
+                            source = ChatStore.SOURCE_MODEL,
+                            modelText = userText
+                        )
+                        currentSessionId = ChatStore.appendToSession(
+                            this,
+                            currentSessionId,
+                            "assistant",
+                            finalDisplay,
+                            source = ChatStore.SOURCE_MODEL,
+                            modelText = cleanAnswer
+                        )
                     }
                     // 2. Model memory (modelHistory) stores the model's ACTUAL JSON / final answer
                     //    (never <think>, never (stopped), never rule-based output strings).
