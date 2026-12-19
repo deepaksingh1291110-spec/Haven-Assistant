@@ -70,6 +70,8 @@ class SettingsActivity : Activity() {
 
     private var rulesEnabled = true
     private var draftModeEnabled = true
+    private var autoReplyEnabled = false
+    private var autoReplyWhitelist = "" 
     private var vibrateSeconds = DEFAULT_VIBRATE_SECONDS
 
     private var systemPrompt = DEFAULT_SYSTEM_PROMPT
@@ -155,6 +157,8 @@ class SettingsActivity : Activity() {
         seedVal = prefs.getString("seed", "Random") ?: "Random"
         rulesEnabled = prefs.getBoolean("rules_enabled", true)
         draftModeEnabled = prefs.getBoolean("draft_mode", true)
+        autoReplyEnabled = prefs.getBoolean(AutoReplyManager.KEY_AUTO_REPLY_ENABLED, false)
+        autoReplyWhitelist = prefs.getString(AutoReplyManager.KEY_AUTO_REPLY_WHITELIST, "") ?: "" 
         vibrateSeconds = prefs.getInt(KEY_VIBRATE_SECONDS, DEFAULT_VIBRATE_SECONDS)
         systemPrompt = prefs.getString("system_prompt", DEFAULT_SYSTEM_PROMPT) ?: DEFAULT_SYSTEM_PROMPT
         stopSequence = prefs.getString("stop_sequence", DEFAULT_STOP_SEQ) ?: DEFAULT_STOP_SEQ
@@ -174,6 +178,8 @@ class SettingsActivity : Activity() {
             .putString("seed", seedVal)
             .putBoolean("rules_enabled", rulesEnabled)
             .putBoolean("draft_mode", draftModeEnabled)
+            .putBoolean(AutoReplyManager.KEY_AUTO_REPLY_ENABLED, autoReplyEnabled)
+            .putString(AutoReplyManager.KEY_AUTO_REPLY_WHITELIST, autoReplyWhitelist.trim())
             .putInt(KEY_VIBRATE_SECONDS, vibrateSeconds)
             .putString("system_prompt", systemPrompt)
             .putString("stop_sequence", stopSequence)
@@ -594,6 +600,35 @@ class SettingsActivity : Activity() {
             "Ask confirmation before sending WhatsApp, Telegram, or Instagram replies.",
             draftModeEnabled
         ) { draftModeEnabled = it })
+        card.addView(thinDivider())
+
+        // 3a. Hands-free Auto-Reply for incoming notifications
+        card.addView(toggleRow(
+            "Auto-reply incoming messages",
+            "Feeds whitelisted 1-on-1 WhatsApp/Telegram/Insta messages to your GGUF model (6s debounce, 2/min, permanent AI label).",
+            autoReplyEnabled
+        ) { autoReplyEnabled = it })
+        card.addView(label("Auto-reply whitelist (comma-separated names)", 13f, softColor).apply {
+            setPadding(0, dp(4), 0, dp(6))
+        })
+        val whitelistInput = EditText(this).apply {
+            setText(autoReplyWhitelist)
+            hint = "Example: prince, rakesh"
+            setHintTextColor(Color.rgb(110, 110, 118))
+            setTextColor(titleColor)
+            textSize = 14f
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = pillDrawable(Color.rgb(26, 26, 30), Color.rgb(52, 52, 60), dp(12))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    autoReplyWhitelist = s?.toString().orEmpty()
+                }
+                override fun afterTextChanged(s: Editable?) {}
+            })
+        }
+        card.addView(whitelistInput, LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(10) })
         card.addView(thinDivider())
 
         // 3b. How long a task reminder vibrates

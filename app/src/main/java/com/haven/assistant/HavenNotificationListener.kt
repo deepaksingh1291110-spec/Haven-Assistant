@@ -39,16 +39,16 @@ class HavenNotificationListener : NotificationListenerService() {
         if (sender.isEmpty() || text.isEmpty()) return
 
         val replyAction = n.actions?.firstOrNull { !it.remoteInputs.isNullOrEmpty() }
-        recordMessage(
-            CapturedMessage(
-                appKey = appInfo.first,
-                appLabel = appInfo.second,
-                sender = sender,
-                text = text,
-                timestamp = sbn.postTime,
-                replyAction = replyAction
-            )
+        val captured = CapturedMessage(
+            appKey = appInfo.first,
+            appLabel = appInfo.second,
+            sender = sender,
+            text = text,
+            timestamp = sbn.postTime,
+            replyAction = replyAction
         )
+        recordMessage(captured)
+        AutoReplyManager.onIncomingMessage(applicationContext, captured)
     }
 
     data class CapturedMessage(
