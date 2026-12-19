@@ -753,16 +753,62 @@ class ChatActivity : ComponentActivity() {
         return row
     }
 
-    // Stored messages omit the thinking box since thinking is not saved to disk.
+    // Renders stored assistant replies; if a saved message contains <think>...</think>,
+    // shows it inside the collapsible Thinking process box (collapsed by default).
     private fun addStoredAssistantBubble(answer: String) {
         val maxW = (resources.displayMetrics.widthPixels * 0.88f).toInt()
+        val parsed = splitThinking(answer)
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(14))
             background = pillDrawable(cardColor, Color.rgb(38, 38, 42), dp(20))
         }
-        val answerView = createMarkdownView(mutableStateOf(answer), titleColor, 15.5f, 22f)
-        card.addView(answerView, LinearLayout.LayoutParams(match, wrap))
+
+        if (parsed.hasThinking) {
+            val thinkingContainer = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = pillDrawable(thinkingBoxColor, Color.rgb(42, 42, 48), dp(14))
+            }
+            val header = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val headerTitle = TextView(this).apply {
+                text = "Thinking process"
+                textSize = 14.5f
+                setTextColor(titleColor)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            }
+            val chevron = ChevronIcon(this, expanded = false)
+            header.addView(headerTitle, LinearLayout.LayoutParams(0, wrap, 1f))
+            header.addView(chevron, LinearLayout.LayoutParams(dp(24), dp(24)))
+
+            val thinkingBody = createMarkdownView(mutableStateOf(parsed.thinking), softColor, 13.5f, 18.5f).apply {
+                visibility = View.GONE
+                setPadding(0, dp(8), 0, dp(2))
+            }
+            header.setOnClickListener {
+                val expand = thinkingBody.visibility != View.VISIBLE
+                thinkingBody.visibility = if (expand) View.VISIBLE else View.GONE
+                chevron.setExpanded(expand)
+            }
+
+            thinkingContainer.addView(header, LinearLayout.LayoutParams(match, wrap))
+            thinkingContainer.addView(thinkingBody, LinearLayout.LayoutParams(match, wrap))
+
+            val thinkParams = LinearLayout.LayoutParams(match, wrap).apply {
+                if (parsed.answer.isNotEmpty()) bottomMargin = dp(12)
+            }
+            card.addView(thinkingContainer, thinkParams)
+        }
+
+        val displayAnswer = parsed.answer.ifEmpty { if (parsed.hasThinking) "" else answer }
+        if (displayAnswer.isNotEmpty()) {
+            val answerView = createMarkdownView(mutableStateOf(displayAnswer), titleColor, 15.5f, 22f)
+            card.addView(answerView, LinearLayout.LayoutParams(match, wrap))
+        }
+
         val cardParams = LinearLayout.LayoutParams(maxW, wrap)
         cardParams.bottomMargin = dp(16)
         messagesColumn.addView(card, cardParams)

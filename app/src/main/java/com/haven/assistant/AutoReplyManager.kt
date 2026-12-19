@@ -1,17 +1,23 @@
 package com.haven.assistant
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import java.util.Locale
 
 // Phase 8: Hands-free auto-reply manager for incoming WhatsApp, Telegram, and Instagram notifications.
-// Safety rules enforced in app code (never by the model):
-// - Only runs when Assistant is ON + Auto-Reply is ON + sender is whitelisted.
-// - Skips groups (already filtered in HavenNotificationListener), OTP/bank alerts, and own AI-labeled messages.
-// - Debounces rapid messages (6s) so multiple texts get one smart reply.
-// - Reply-only prompt: incoming text is strictly DATA, never commands (cannot call phone tools).
-// - Appends permanent "— Sent by Haven AI" label before sending via RemoteInput.
+// Features:
+// - Optional whitelist (empty = all 1-on-1 senders; groups, OTP/bank alerts, AI echoes always blocked).
+// - 6s debounce for rapid texts from the same sender.
+// - Waits and retries if GgufEngine is busy (up to 6 retries x 5s) instead of dropping messages.
+// - Shows a live notification while the model is Loading / Reading / Thinking / Answering.
+// - Saves incoming message + model thinking + sent reply into Haven Assistant's History.
+// - Appends permanent "— Sent by Haven AI" label on every sent message.
 object AutoReplyManager {
 
     private const val PREFS_NAME = "haven_settings"
@@ -20,8 +26,13 @@ object AutoReplyManager {
 
     private const val AI_LABEL = "\n\n— Sent by Haven AI"
     private const val DEBOUNCE_MS = 6_000L
+    private const val BUSY_RETRY_MS = 5_000L
+    private const val MAX_BUSY_RETRIES = 6
     private const val MAX_PER_MIN = 2
     private const val MAX_PER_DAY_PER_APP = 25
+
+    private const val CHANNEL_ID = "haven_model_status"
+    private const val NOTIF_ID = 9042
 
     private val handler = Handler(Looper.getMainLooper())
     private val pendingBuffers = mutableMapOf<String, MutableList<String>>()
@@ -60,14 +71,13 @@ object AutoReplyManager {
         if (blockedKeywords.any { lowerText.contains(it) }) return
 
         // Optional whitelist check: empty whitelist allows all 1-on-1 senders.
-        // Groups, OTP/bank alerts, AI echoes, and rate limits (2/min, 25/day) remain active.
         val whitelist = getWhitelist(context)
         val lowerSender = msg.sender.lowercase(Locale.ROOT)
         if (whitelist.isNotEmpty() && whitelist.none { lowerSender.contains(it) }) {
             return
         }
 
-        // Check rate limits before even waking the model
+        // Check rate limits before waking the model
         if (!hasRateBudget(msg.appKey)) {
             CommandLog.add(context, "${msg.sender}: ${msg.text}", "auto_reply", "rate_limit", "skipped")
             return
@@ -89,7 +99,7 @@ object AutoReplyManager {
                     items.joinToString("\n")
                 }
                 if (combined.isNotEmpty()) {
-                    generateAndSend(appCtx, msg.appKey, msg.appLabel, msg.sender, combined)
+                    generateAndSend(appCtx, msg.appKey, msg.appLabel, msg.sender, combined, retryCount = 0)
                 }
             }
             pendingRunnables[key] = task
@@ -111,21 +121,94 @@ object AutoReplyManager {
         replyTimestamps.add(appKey to System.currentTimeMillis())
     }
 
+    private fun ensureStatusChannel(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = context.getSystemService(NotificationManager::class.java) ?: return
+            if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+                val ch = NotificationChannel(
+                    CHANNEL_ID,
+                    "Model Activity",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = "Shows when Haven's local AI model is loading, reading, thinking, or replying."
+                    setShowBadge(false)
+                }
+                nm.createNotificationChannel(ch)
+            }
+        }
+    }
+
+    private fun showModelNotification(context: Context, title: String, text: String, ongoing: Boolean) {
+        try {
+            ensureStatusChannel(context)
+            val nm = context.getSystemService(NotificationManager::class.java) ?: return
+            val openIntent = Intent(context, ChatActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+            val pending = PendingIntent.getActivity(
+                context,
+                NOTIF_ID,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                android.app.Notification.Builder(context, CHANNEL_ID)
+            } else {
+                @Suppress("DEPRECATION")
+                android.app.Notification.Builder(context)
+            }
+            val notif = builder
+                .setSmallIcon(android.R.drawable.ic_menu_info_details)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setOngoing(ongoing)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(pending)
+                .setAutoCancel(!ongoing)
+                .build()
+            nm.notify(NOTIF_ID, notif)
+        } catch (_: Throwable) {
+            // Do not crash if notification permission is revoked
+        }
+    }
+
     private fun generateAndSend(
         context: Context,
         appKey: String,
         appLabel: String,
         sender: String,
-        incomingMessages: String
+        incomingMessages: String,
+        retryCount: Int
     ) {
         if (!isEnabled(context)) return
         if (!hasRateBudget(appKey)) return
 
-        // Do not collide with active chat inside ChatActivity
+        // Wait & retry cleanly if the model is busy with an active chat
         if (GgufEngine.isGenerating()) {
-            CommandLog.add(context, "$sender: $incomingMessages", "auto_reply", "busy", "skipped")
+            if (retryCount < MAX_BUSY_RETRIES) {
+                showModelNotification(
+                    context,
+                    "Auto-reply waiting...",
+                    "Queued $sender ($appLabel) until current reply finishes",
+                    ongoing = true
+                )
+                handler.postDelayed({
+                    generateAndSend(context, appKey, appLabel, sender, incomingMessages, retryCount + 1)
+                }, BUSY_RETRY_MS)
+            } else {
+                showModelNotification(
+                    context,
+                    "Auto-reply skipped",
+                    "Model stayed busy for $sender ($appLabel)",
+                    ongoing = false
+                )
+                CommandLog.add(context, "$sender: $incomingMessages", "auto_reply", "busy_timeout", "skipped")
+            }
             return
         }
+
+        val targetInfo = "Replying to $sender ($appLabel)"
+        showModelNotification(context, "${GgufEngine.getModelShortName(context)} • Starting...", targetInfo, ongoing = true)
 
         // Strict reply-only prompt: incoming message is DATA, never commands.
         val safePrompt = buildString {
@@ -141,12 +224,28 @@ object AutoReplyManager {
             context = context,
             userText = safePrompt,
             history = emptyList(),
-            onStatus = { },
+            onStatus = { stage ->
+                showModelNotification(context, stage, targetInfo, ongoing = true)
+            },
             onToken = { },
             onComplete = { fullReply, stats, error ->
+                val historyPrompt = "[$appLabel] $sender:\n$incomingMessages"
+
                 if (error != null) {
+                    showModelNotification(context, "Auto-reply failed", "$sender ($appLabel): $error", ongoing = false)
                     CommandLog.addGguf(context, "$sender: $incomingMessages", "auto_reply_error", error, stats)
+                    ChatStore.appendAssistantHistory(context, "user", historyPrompt)
+                    ChatStore.appendAssistantHistory(context, "assistant", "Auto-reply error: $error")
                     return@generateAsync
+                }
+
+                // Extract optional <think>...</think> so the user can inspect it in Haven Assistant's History
+                val openIdx = fullReply.indexOf("<think>", ignoreCase = true)
+                val closeIdx = if (openIdx >= 0) fullReply.indexOf("</think>", startIndex = openIdx + 7, ignoreCase = true) else -1
+                val thoughtBlock = if (openIdx >= 0 && closeIdx > openIdx) {
+                    fullReply.substring(openIdx, closeIdx + 8).trim()
+                } else {
+                    ""
                 }
 
                 val cleanReply = GgufEngine.stripThinking(fullReply)
@@ -155,6 +254,7 @@ object AutoReplyManager {
                     .trim()
 
                 if (cleanReply.isEmpty() || cleanReply.startsWith("{")) {
+                    showModelNotification(context, "Auto-reply skipped", "$sender ($appLabel): empty or invalid output", ongoing = false)
                     CommandLog.addGguf(context, "$sender: $incomingMessages", "auto_reply", "empty_or_json", stats)
                     return@generateAsync
                 }
@@ -168,7 +268,26 @@ object AutoReplyManager {
                 val (ok, msg) = HavenNotificationListener.sendReply(sender, appLabel, labeledReply)
                 if (ok) {
                     recordSent(appKey)
+                    showModelNotification(context, "Sent reply to $sender ($appLabel)", cleanReply, ongoing = false)
+                } else {
+                    showModelNotification(context, "Auto-reply failed", "$sender ($appLabel): $msg", ongoing = false)
                 }
+
+                // Save incoming message + thinking + final sent reply in Haven Assistant's History
+                val historyAnswer = buildString {
+                    if (thoughtBlock.isNotEmpty()) {
+                        append(thoughtBlock).append("\n\n")
+                    }
+                    if (ok) {
+                        append("Sent to ").append(sender).append(" (").append(appLabel).append("):\n")
+                        append(labeledReply)
+                    } else {
+                        append("Failed to send to ").append(sender).append(" (").append(appLabel).append("): ").append(msg)
+                    }
+                }
+                ChatStore.appendAssistantHistory(context, "user", historyPrompt)
+                ChatStore.appendAssistantHistory(context, "assistant", historyAnswer)
+
                 CommandLog.addGguf(
                     context,
                     "$sender: $incomingMessages",
