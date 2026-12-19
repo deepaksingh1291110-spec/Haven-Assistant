@@ -159,6 +159,79 @@ object RulesRouter {
             }
         }
 
+        // 8b. Media controls (play, pause, next, previous)
+        if (lower == "pause" || lower == "pause music" || lower == "stop music") {
+            return Command("media_control", params = mapOf("command" to "pause"))
+        }
+        if (lower == "play" || lower == "play music" || lower == "resume music") {
+            return Command("media_control", params = mapOf("command" to "play"))
+        }
+        if (lower.contains("next song") || lower.contains("next track") || lower == "skip" || lower == "skip song") {
+            return Command("media_control", params = mapOf("command" to "next"))
+        }
+        if (lower.contains("previous song") || lower.contains("previous track") || lower.contains("prev song")) {
+            return Command("media_control", params = mapOf("command" to "previous"))
+        }
+
+        // 8c. Brightness, Do Not Disturb, Auto-rotate
+        if (lower.contains("brightness")) {
+            val pct = Regex("(\\d{1,3})").find(lower)?.groupValues?.get(1)?.toIntOrNull()
+            if (pct != null) {
+                return Command("set_brightness", params = mapOf("percent" to pct.toString()))
+            }
+        }
+        if (lower.contains("do not disturb") || lower.contains(" dnd") || lower.startsWith("dnd")) {
+            val on = !lower.contains("off") && !lower.contains("disable")
+            return Command("set_dnd", params = mapOf("on" to on.toString()))
+        }
+        if (lower.contains("auto rotate") || lower.contains("auto-rotate") || lower.contains("rotation")) {
+            val auto = !lower.contains("off") && !lower.contains("lock")
+            return Command("set_rotation", params = mapOf("auto" to auto.toString()))
+        }
+
+        // 8d. Clipboard, Camera, Recorder, Location
+        if (lower.contains("read clipboard") || lower.contains("what's on my clipboard") || lower == "clipboard") {
+            return Command("get_clipboard")
+        }
+        if (lower.startsWith("copy ")) {
+            val clipText = text.substring(5).trim()
+            if (clipText.isNotEmpty()) return Command("copy_clipboard", target = clipText)
+        }
+        if (lower == "open camera" || lower == "take a photo" || lower == "camera") {
+            return Command("open_camera")
+        }
+        if (lower.contains("open recorder") || lower.contains("record audio") || lower.contains("voice recorder")) {
+            return Command("open_recorder")
+        }
+        if (lower.contains("where am i") || lower.contains("my location") || lower.contains("current location")) {
+            return Command("get_location")
+        }
+
+        // 8e. Maps & Web search
+        if (lower.startsWith("search maps for ") || lower.startsWith("maps ")) {
+            val q = text.replaceFirst(Regex("^(?:search maps for|maps)\\s+", RegexOption.IGNORE_CASE), "").trim()
+            return Command("open_maps", target = q)
+        }
+        if (lower.startsWith("search google for ") || lower.startsWith("google ")) {
+            val q = text.replaceFirst(Regex("^(?:search google for|google)\\s+", RegexOption.IGNORE_CASE), "").trim()
+            if (q.isNotEmpty()) return Command("web_search", target = q)
+        }
+
+        // 8f. Contacts, Call log, SMS read, Calendar read
+        if (lower.startsWith("find contact ") || lower.startsWith("search contact ") || lower.startsWith("contact ")) {
+            val q = text.replaceFirst(Regex("^(?:find contact|search contact|contact)\\s+", RegexOption.IGNORE_CASE), "").trim()
+            return Command("search_contacts", target = q)
+        }
+        if (lower.contains("recent calls") || lower.contains("call log") || lower.contains("missed calls")) {
+            return Command("get_call_log")
+        }
+        if (lower.contains("read sms") || lower.contains("recent sms") || lower.contains("check sms") || lower.contains("my sms")) {
+            return Command("get_sms")
+        }
+        if (lower.contains("upcoming events") || lower.contains("my calendar") || lower.contains("calendar events")) {
+            return Command("get_calendar")
+        }
+
         // 9. Open app
         openAppRegex.find(text)?.let { m ->
             val appName = m.groupValues[1].trim()
@@ -324,7 +397,7 @@ object ReminderParser {
 
 // Phase 4: Post-decision safety & permission gate. Never inside the model.
 object SafetyGate {
-    private val friendWhitelist = setOf("get_status", "battery_storage", "set_timer")
+    private val friendWhitelist = setOf("get_status", "battery_storage", "set_timer", "media_control")
 
     fun check(context: Context, command: Command, tier: SpeakerTier): String? {
         if (!Prefs.isEnabled(context)) {
@@ -390,7 +463,12 @@ object ToolEngine {
         if (!Prefs.isEnabled(context)) {
             return ToolResult(false, "SafetyGate: Assistant is switched off.", "Assistant is off. Reply was not sent.")
         }
-        val (ok, msg) = HavenNotificationListener.sendReply(draft.sender, draft.app, withAiLabel(draft.text))
+        val labeledText = withAiLabel(draft.text)
+        val (ok, msg) = if (draft.app.equals("sms", ignoreCase = true)) {
+            DeviceTools.sendSms(context, draft.sender, labeledText)
+        } else {
+            HavenNotificationListener.sendReply(draft.sender, draft.app, labeledText)
+        }
         CommandLog.add(context, "confirm_reply:${draft.sender}", "user_confirm", "reply_message", if (ok) "sent" else "failed")
         return ToolResult(
             ok = ok,
@@ -402,7 +480,12 @@ object ToolEngine {
     private val knownActions = setOf(
         "flashlight", "get_status", "open_panel", "battery_storage",
         "set_volume", "set_timer", "open_app", "get_messages",
-        "reply_message", "add_task", "list_tasks"
+        "reply_message", "add_task", "list_tasks",
+        "media_control", "set_brightness", "set_dnd", "set_rotation",
+        "get_clipboard", "copy_clipboard", "open_camera", "open_recorder",
+        "set_alarm", "open_maps", "web_search", "get_location",
+        "search_contacts", "get_call_log", "get_sms", "send_sms",
+        "get_calendar", "add_calendar_event"
     )
 
     // Parses a JSON tool call returned by a GGUF model and runs it through SafetyGate + dispatch.
@@ -457,7 +540,7 @@ object ToolEngine {
 
         val result = dispatch(context, cmd, tier)
         CommandLog.add(context, userInput, "gguf", action, if (result.ok) "ok" else "failed")
-        val skipFollowup = action == "reply_message" || result.draftReply != null
+        val skipFollowup = action == "reply_message" || action == "send_sms" || result.draftReply != null
         return result.copy(
             action = action,
             modelJson = jsonText,
@@ -550,6 +633,104 @@ object ToolEngine {
                         }
                     }
                 }
+            }
+            "media_control" -> {
+                val mediaCmd = cmd.params["command"] ?: cmd.target.ifEmpty { "toggle" }
+                val (ok, msg) = DeviceTools.mediaControl(context, mediaCmd)
+                ToolResult(ok, "$baseThinking\n3. DeviceTools.mediaControl: $msg", msg)
+            }
+            "set_brightness" -> {
+                val pct = cmd.params["percent"]?.toIntOrNull() ?: cmd.target.toIntOrNull() ?: 50
+                val (ok, msg) = DeviceTools.setBrightness(context, pct)
+                ToolResult(ok, "$baseThinking\n3. DeviceTools.setBrightness: $msg", msg)
+            }
+            "set_dnd" -> {
+                val on = cmd.params["on"]?.equals("true", ignoreCase = true) ?: true
+                val (ok, msg) = DeviceTools.setDnd(context, on)
+                ToolResult(ok, "$baseThinking\n3. DeviceTools.setDnd: $msg", msg)
+            }
+            "set_rotation" -> {
+                val auto = cmd.params["auto"]?.equals("true", ignoreCase = true) ?: true
+                val (ok, msg) = DeviceTools.setRotation(context, auto)
+                ToolResult(ok, "$baseThinking\n3. DeviceTools.setRotation: $msg", msg)
+            }
+            "get_clipboard" -> {
+                val (ok, msg) = DeviceTools.getClipboard(context)
+                ToolResult(ok, "$baseThinking\n3. DeviceTools.getClipboard.", msg)
+            }
+            "copy_clipboard" -> {
+                val textToCopy = cmd.params["text"].orEmpty().ifEmpty { cmd.target }
+                val (ok, msg) = DeviceTools.copyToClipboard(context, textToCopy)
+                ToolResult(ok, "$baseThinking\n3. DeviceTools.copyToClipboard: $msg", msg)
+            }
+            "open_camera" -> {
+                val (ok, msg) = DeviceTools.openCamera(context)
+                ToolResult(ok, "$baseThinking\n3. DeviceTools.openCamera: $msg", msg)
+            }
+            "open_recorder" -> {
+                val (ok, msg) = DeviceTools.openAudioRecorder(context)
+                ToolResult(ok, "$baseThinking\n3. DeviceTools.openAudioRecorder: $msg", msg)
+            }
+            "set_alarm" -> {
+                val h = cmd.params["hour"]?.toIntOrNull() ?: 7
+                val m = cmd.params["minute"]?.toIntOrNull() ?: 0
+                val (ok, msg) = DeviceTools.setAlarm(context, h, m, cmd.target)
+                ToolResult(ok, "$baseThinking\n3. DeviceTools.setAlarm: $msg", msg)
+            }
+            "open_maps" -> {
+                val (ok, msg) = DeviceTools.openMaps(context, cmd.target)
+                ToolResult(ok, "$baseThinking\n3. DeviceTools.openMaps: $msg", msg)
+            }
+            "web_search" -> {
+                val (ok, msg) = DeviceTools.openWebSearch(context, cmd.target)
+                ToolResult(ok, "$baseThinking\n3. DeviceTools.openWebSearch: $msg", msg)
+            }
+            "get_location" -> {
+                val (ok, msg) = DeviceTools.getLastLocation(context)
+                ToolResult(ok, "$baseThinking\n3. DeviceTools.getLastLocation.", msg)
+            }
+            "search_contacts" -> {
+                val (ok, msg) = DeviceTools.searchContacts(context, cmd.target)
+                ToolResult(ok, "$baseThinking\n3. DeviceTools.searchContacts.", msg)
+            }
+            "get_call_log" -> {
+                val limit = cmd.params["limit"]?.toIntOrNull() ?: 5
+                val (ok, msg) = DeviceTools.getRecentCalls(context, limit)
+                ToolResult(ok, "$baseThinking\n3. DeviceTools.getRecentCalls.", msg)
+            }
+            "get_sms" -> {
+                val limit = cmd.params["limit"]?.toIntOrNull() ?: 5
+                val (ok, msg) = DeviceTools.getRecentSms(context, limit)
+                ToolResult(ok, "$baseThinking\n3. DeviceTools.getRecentSms (data only).", msg)
+            }
+            "send_sms" -> {
+                val number = cmd.target.trim()
+                val rawText = cmd.params["text"].orEmpty().trim()
+                if (number.isEmpty() || rawText.isEmpty()) {
+                    ToolResult(false, "$baseThinking\n3. Missing number or SMS text.", "Please give both the phone number and message text.")
+                } else {
+                    val labeled = withAiLabel(rawText)
+                    val draft = DraftReply(app = "sms", sender = number, text = rawText)
+                    ToolResult(
+                        ok = true,
+                        thinking = "$baseThinking\n3. Draft mode: waiting for owner confirmation before sending SMS.",
+                        answer = "Ready to send SMS to $number:\n\"$labeled\"",
+                        draftReply = draft,
+                        skipModelFollowup = true
+                    )
+                }
+            }
+            "get_calendar" -> {
+                val limit = cmd.params["limit"]?.toIntOrNull() ?: 5
+                val (ok, msg) = DeviceTools.getUpcomingEvents(context, limit)
+                ToolResult(ok, "$baseThinking\n3. DeviceTools.getUpcomingEvents.", msg)
+            }
+            "add_calendar_event" -> {
+                val title = cmd.target.ifBlank { cmd.params["title"].orEmpty() }
+                val startMs = cmd.params["start_millis"]?.toLongOrNull() ?: (System.currentTimeMillis() + 3_600_000L)
+                val endMs = cmd.params["end_millis"]?.toLongOrNull() ?: (startMs + 3_600_000L)
+                val (ok, msg) = DeviceTools.addCalendarEvent(context, title, startMs, endMs)
+                ToolResult(ok, "$baseThinking\n3. DeviceTools.addCalendarEvent: $msg", msg)
             }
             "add_task" -> addTask(context, cmd, tier, baseThinking)
             "list_tasks" -> listTasks(context, baseThinking)

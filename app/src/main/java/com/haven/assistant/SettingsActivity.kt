@@ -1,6 +1,7 @@
 package com.haven.assistant
 
 import android.Manifest
+import android.app.NotificationManager
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -90,6 +91,9 @@ class SettingsActivity : Activity() {
     private lateinit var notifRow: TextView
     private lateinit var batteryRow: TextView
     private lateinit var tasksRow: TextView
+    private lateinit var writeSettingsRow: TextView
+    private lateinit var dndAccessRow: TextView
+    private lateinit var dataPermsRow: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -657,10 +661,37 @@ class SettingsActivity : Activity() {
             startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
         }
 
+        writeSettingsRow = actionStatusRow("Brightness / rotation access") {
+            startActivity(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName")))
+        }
+        dndAccessRow = actionStatusRow("Do Not Disturb access") {
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+        }
+        dataPermsRow = actionStatusRow("Device & data permissions") {
+            val needed = arrayOf(
+                Manifest.permission.ACCESS_COARSE_LOCATION,
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.READ_CONTACTS,
+                Manifest.permission.READ_CALL_LOG,
+                Manifest.permission.READ_SMS,
+                Manifest.permission.SEND_SMS,
+                Manifest.permission.READ_CALENDAR,
+                Manifest.permission.WRITE_CALENDAR
+            ).filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+            if (needed.isNotEmpty()) {
+                requestPermissions(needed.toTypedArray(), 202)
+            } else {
+                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+            }
+        }
+
         card.addView(tasksRow)
         card.addView(messageAccessRow)
         card.addView(notifRow)
         card.addView(batteryRow)
+        card.addView(writeSettingsRow)
+        card.addView(dndAccessRow)
+        card.addView(dataPermsRow)
         card.addView(appInfoRow)
 
         toolsContainer.addView(card, LinearLayout.LayoutParams(match, wrap))
@@ -859,6 +890,28 @@ class SettingsActivity : Activity() {
         val activeTasks = TaskStore.all(this).count { TaskScheduler.nextTriggerMillis(it) != null }
         tasksRow.text = "Tasks & reminders: $activeTasks active"
         tasksRow.setTextColor(if (activeTasks > 0) greenColor else titleColor)
+
+        val wsOk = Settings.System.canWrite(this)
+        writeSettingsRow.text = "Brightness / rotation: " + if (wsOk) "Allowed" else "Tap to allow"
+        writeSettingsRow.setTextColor(if (wsOk) greenColor else titleColor)
+
+        val dndOk = getSystemService(NotificationManager::class.java).isNotificationPolicyAccessGranted
+        dndAccessRow.text = "Do Not Disturb access: " + if (dndOk) "Allowed" else "Tap to allow"
+        dndAccessRow.setTextColor(if (dndOk) greenColor else titleColor)
+
+        val dataPerms = arrayOf(
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.READ_CALL_LOG,
+            Manifest.permission.READ_SMS,
+            Manifest.permission.SEND_SMS,
+            Manifest.permission.READ_CALENDAR,
+            Manifest.permission.WRITE_CALENDAR
+        )
+        val grantedCount = dataPerms.count { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+        dataPermsRow.text = "Data permissions (Contacts/SMS/Cal/Loc): $grantedCount/${dataPerms.size}"
+        dataPermsRow.setTextColor(if (grantedCount == dataPerms.size) greenColor else titleColor)
     }
 
     private fun paramCell(name: String, initial: String, onChange: (String) -> Unit): Pair<View, EditText> {
