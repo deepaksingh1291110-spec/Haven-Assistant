@@ -1,5 +1,7 @@
 package com.haven.assistant
 
+import android.Manifest
+
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.MaterialTheme
