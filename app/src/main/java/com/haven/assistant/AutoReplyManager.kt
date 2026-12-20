@@ -54,7 +54,8 @@ object AutoReplyManager {
             "- Do NOT output JSON or tool calls.\n" +
             "- Do NOT add any footer or signature line (the app adds it automatically).\n" +
             "- Use the previous conversation with this sender only as context for who messaged and why you replied.\n" +
-            "- Write ONLY one short, polite, natural reply (1-2 sentences)."
+            "- Match the sender's language exactly: reply in English for English, Hindi (Devanagari) for Hindi, and Hinglish (Hindi written in English letters) for Hinglish.\n" +
+            "- Write ONLY your direct reply. Do not explain yourself or give options."
 
     @Volatile
     private var wakeLock: PowerManager.WakeLock? = null
