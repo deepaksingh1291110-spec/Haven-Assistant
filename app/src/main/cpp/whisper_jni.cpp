@@ -100,3 +100,21 @@ Java_com_haven_assistant_SttEngine_nativeTranscribe(
 
     return env->NewStringUTF(out.c_str());
 }
+
+// Android CPU-only build stubs for optional Apple Neural Engine (ANEForge) symbols
+// referenced by recent whisper.cpp src/whisper.cpp when compiled directly.
+extern "C" {
+__attribute__((weak)) void * whisper_aneforge_init(const char * /*path_model*/) {
+    return nullptr;
+}
+__attribute__((weak)) void whisper_aneforge_free(void * /*ctx*/) {
+}
+__attribute__((weak)) void whisper_aneforge_encode(
+    void * /*ctx*/,
+    int /*n_mel*/,
+    int /*n_len*/,
+    const float * /*mel*/,
+    float * /*out*/
+) {
+}
+}
