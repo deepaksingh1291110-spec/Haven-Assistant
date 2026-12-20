@@ -13,6 +13,7 @@ import androidx.compose.ui.unit.sp
 import com.haven.chat.ui.chat.MarkdownText
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
@@ -58,6 +59,7 @@ class ChatActivity : ComponentActivity() {
     private lateinit var messagesColumn: LinearLayout
     private lateinit var statusPill: TextView
     private lateinit var inputField: EditText
+    private lateinit var micButton: TextView
     private lateinit var sendButton: SendArrowButton
     private lateinit var drawer: SideMenuDrawer
 
@@ -141,7 +143,17 @@ class ChatActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        BackgroundVoiceListener.setAppForeground(this, true)
         refreshStatusPill()
+    }
+
+    override fun onPause() {
+        if (VoiceRecorder.isRecording()) {
+            VoiceRecorder.stopAndGetSamples()
+            updateMicButtonUi(false)
+        }
+        BackgroundVoiceListener.setAppForeground(this, false)
+        super.onPause()
     }
 
     @Deprecated("Deprecated in Java")
@@ -366,10 +378,78 @@ class ChatActivity : ComponentActivity() {
             }
             override fun afterTextChanged(s: Editable?) {}
         })
+        micButton = TextView(this).apply {
+            text = "Mic"
+            textSize = 12f
+            gravity = Gravity.CENTER
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(titleColor)
+            background = pillDrawable(Color.rgb(34, 34, 40), Color.rgb(62, 62, 70), dp(999))
+            setOnClickListener { handleChatMicTap() }
+        }
+        bar.addView(micButton, LinearLayout.LayoutParams(dp(44), dp(36)).apply { rightMargin = dp(6) })
         bar.addView(sendButton, LinearLayout.LayoutParams(dp(40), dp(40)))
 
         outer.addView(bar, FrameLayout.LayoutParams(match, wrap))
         return outer
+    }
+
+    private fun updateMicButtonUi(recording: Boolean) {
+        if (!::micButton.isInitialized) return
+        if (recording) {
+            micButton.text = "■"
+            micButton.setTextColor(Color.WHITE)
+            micButton.background = pillDrawable(Color.rgb(200, 56, 56), Color.rgb(240, 96, 96), dp(999))
+        } else {
+            micButton.text = "Mic"
+            micButton.setTextColor(titleColor)
+            micButton.background = pillDrawable(Color.rgb(34, 34, 40), Color.rgb(62, 62, 70), dp(999))
+        }
+    }
+
+    private fun handleChatMicTap() {
+        if (GgufEngine.isGenerating() || SttEngine.isBusy()) return
+
+        if (VoiceRecorder.isRecording()) {
+            updateMicButtonUi(false)
+            statusPill.text = "Transcribing..."
+            val samples = VoiceRecorder.stopAndGetSamples()
+            SttEngine.transcribeAsync(this, samples) { text, error ->
+                statusPill.text = readyStatusLabel()
+                if (error != null) {
+                    android.widget.Toast.makeText(this, error, android.widget.Toast.LENGTH_LONG).show()
+                    return@transcribeAsync
+                }
+                val clean = text.trim()
+                if (clean.isEmpty()) {
+                    android.widget.Toast.makeText(this, "Could not hear speech", android.widget.Toast.LENGTH_SHORT).show()
+                    return@transcribeAsync
+                }
+                inputField.setText(clean)
+                inputField.setSelection(clean.length)
+                sendCurrentMessage()
+            }
+            return
+        }
+
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 204)
+            return
+        }
+
+        // Ensure background Jarvis mic is completely released before starting Chat Mic.
+        BackgroundVoiceListener.setAppForeground(this, true)
+        val started = VoiceRecorder.start(this) { err ->
+            runOnUiThread {
+                updateMicButtonUi(false)
+                statusPill.text = readyStatusLabel()
+                android.widget.Toast.makeText(this, err, android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
+        if (started) {
+            updateMicButtonUi(true)
+            statusPill.text = "Listening..."
+        }
     }
 
     private fun seedPreviewConversation() {

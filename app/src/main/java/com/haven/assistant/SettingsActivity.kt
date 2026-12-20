@@ -87,6 +87,7 @@ class SettingsActivity : Activity() {
 
     private lateinit var modelSelectorText: TextView
     private lateinit var serviceSwitch: Switch
+    private lateinit var globalMicSwitch: Switch
     private lateinit var messageAccessRow: TextView
     private lateinit var notifRow: TextView
     private lateinit var batteryRow: TextView
@@ -590,6 +591,37 @@ class SettingsActivity : Activity() {
         card.addView(svcRow, LinearLayout.LayoutParams(match, wrap))
         card.addView(thinDivider())
 
+        // 1b. Global Mic (Jarvis mode) right below Assistant service
+        val micRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(12), 0, dp(12))
+        }
+        val micText = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        micText.addView(label("Global Mic (Jarvis mode)", 15f, titleColor))
+        micText.addView(label("Double-clap trigger in background. Pauses when app is open.", 12.5f, softColor))
+        globalMicSwitch = Switch(this).apply {
+            isChecked = BackgroundVoiceListener.isEnabled(this@SettingsActivity)
+            setOnCheckedChangeListener { _, on ->
+                if (on && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                    prefs.edit().putBoolean(BackgroundVoiceListener.KEY_GLOBAL_MIC, true).apply()
+                    requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 203)
+                    return@setOnCheckedChangeListener
+                }
+                prefs.edit().putBoolean(BackgroundVoiceListener.KEY_GLOBAL_MIC, on).apply()
+                if (Prefs.isEnabled(this@SettingsActivity)) {
+                    AssistantService.start(this@SettingsActivity)
+                }
+                if (!on) {
+                    BackgroundVoiceListener.stop()
+                }
+            }
+        }
+        micRow.addView(micText, LinearLayout.LayoutParams(0, wrap, 1f))
+        micRow.addView(globalMicSwitch, LinearLayout.LayoutParams(wrap, wrap))
+        card.addView(micRow, LinearLayout.LayoutParams(match, wrap))
+        card.addView(thinDivider())
+
         // 2. Rules layer toggle
         card.addView(toggleRow(
             "Rules layer",
@@ -880,6 +912,7 @@ class SettingsActivity : Activity() {
         }
         modelSelectorText.text = "$chatLine\n$sttLine"
         serviceSwitch.isChecked = Prefs.isEnabled(this)
+        globalMicSwitch.isChecked = BackgroundVoiceListener.isEnabled(this)
         val msgOk = HavenNotificationListener.isPermissionGranted(this)
         messageAccessRow.text = "Message access: " + if (msgOk) "Allowed" else "Tap to allow"
         messageAccessRow.setTextColor(if (msgOk) greenColor else titleColor)
