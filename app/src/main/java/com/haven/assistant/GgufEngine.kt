@@ -223,6 +223,29 @@ object GgufEngine {
         return s.trim()
     }
 
+    // Extracts the first thinking block (<think>, <ifm|think>, and fast/faster variants)
+    // so AutoReplyManager can save it to History without duplicating tag logic.
+    fun extractThinkingBlock(text: String): String {
+        var bestIdx = -1
+        var bestOpen = ""
+        var bestClose = ""
+        for ((openTag, closeTag) in THINK_TAG_PAIRS) {
+            val idx = text.indexOf(openTag, ignoreCase = true)
+            if (idx >= 0 && (bestIdx < 0 || idx < bestIdx)) {
+                bestIdx = idx
+                bestOpen = openTag
+                bestClose = closeTag
+            }
+        }
+        if (bestIdx < 0) return ""
+        val closeIdx = text.indexOf(bestClose, startIndex = bestIdx + bestOpen.length, ignoreCase = true)
+        return if (closeIdx > bestIdx) {
+            text.substring(bestIdx, closeIdx + bestClose.length).trim()
+        } else {
+            text.substring(bestIdx).trim()
+        }
+    }
+
     private fun isInsideThinkingBlock(text: String): Boolean {
         for ((openTag, closeTag) in THINK_TAG_PAIRS) {
             val openIdx = text.indexOf(openTag, ignoreCase = true)
@@ -431,6 +454,7 @@ object GgufEngine {
         context: Context,
         userText: String,
         history: List<Pair<String, String>> = emptyList(),
+        systemPromptOverride: String? = null,
         toolFollowup: ToolFollowup? = null,
         onStatus: (String) -> Unit,
         onToken: (String) -> Unit,
@@ -475,7 +499,8 @@ object GgufEngine {
                     prefs.getString("seed", "Random")?.trim()?.toLongOrNull() ?: -1L
                 } else -1L
 
-                val systemPrompt = prefs.getString("system_prompt", "")?.trim().orEmpty()
+                val systemPrompt = systemPromptOverride?.trim()
+                    ?: prefs.getString("system_prompt", "")?.trim().orEmpty()
                 val stopRaw = prefs.getString("stop_sequence", "")?.trim().orEmpty()
                 val userStops = stopRaw.split(",", "\n")
                     .map { it.trim() }
