@@ -14,6 +14,15 @@ object GgufEngine {
     private const val PREFS_NAME = "haven_settings"
     private const val OS_HEADROOM_BYTES = 250L * 1024L * 1024L
 
+    private val THINK_TAG_PAIRS = listOf(
+        "<ifm|think_faster>" to "</ifm|think_faster>",
+        "<ifm|think_fast>" to "</ifm|think_fast>",
+        "<ifm|think>" to "</ifm|think>",
+        "<think_faster>" to "</think_faster>",
+        "<think_fast>" to "</think_fast>",
+        "<think>" to "</think>"
+    )
+
     interface TokenCallback {
         fun onToken(piece: String)
     }
@@ -43,7 +52,8 @@ object GgufEngine {
     private data class BuiltPrompt(
         val text: String,
         val prefillThinkTag: Boolean,
-        val extraStops: List<String>
+        val extraStops: List<String>,
+        val thinkOpener: String = "<think>\n"
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -93,10 +103,16 @@ object GgufEngine {
         return if (file.exists() && file.isFile) file else null
     }
 
+    private fun isK2HorizonName(modelName: String): Boolean {
+        val lower = modelName.lowercase()
+        return lower.contains("k2-horizon") || lower.contains("k2_horizon") || lower.contains("k2horizon")
+    }
+
     fun getModelShortName(context: Context): String {
         val name = getMainModelFile(context)?.nameWithoutExtension ?: return "GGUF"
         val lower = name.lowercase()
         return when {
+            isK2HorizonName(lower) -> "K2-Horizon"
             lower.contains("nemotron") -> "Nemotron"
             lower.contains("qwen") -> "Qwen"
             lower.contains("gemma") -> "Gemma"
@@ -188,25 +204,38 @@ object GgufEngine {
         }
     }
 
-    // Strips any <think>...</think> blocks and ignores "(stopped)" messages
-    // so only clean final answers are ever sent back to the model.
+    // Strips any <think>...</think> or <ifm|think>...</ifm|think> (and fast/faster variants)
+    // and ignores "(stopped)" messages so only clean final answers are ever sent back to the model.
     fun stripThinking(text: String): String {
         var s = text
-        while (true) {
-            val open = s.indexOf("<think>", ignoreCase = true)
-            if (open < 0) break
-            val close = s.indexOf("</think>", startIndex = open + 7, ignoreCase = true)
-            s = if (close >= 0) {
-                s.removeRange(open, close + 8)
-            } else {
-                s.substring(0, open)
+        for ((openTag, closeTag) in THINK_TAG_PAIRS) {
+            while (true) {
+                val open = s.indexOf(openTag, ignoreCase = true)
+                if (open < 0) break
+                val close = s.indexOf(closeTag, startIndex = open + openTag.length, ignoreCase = true)
+                s = if (close >= 0) {
+                    s.removeRange(open, close + closeTag.length)
+                } else {
+                    s.substring(0, open)
+                }
             }
         }
         return s.trim()
     }
 
-    private fun pass1AssistantText(followup: ToolFollowup, reasoningThinking: Boolean): String {
-        return if (reasoningThinking) {
+    private fun isInsideThinkingBlock(text: String): Boolean {
+        for ((openTag, closeTag) in THINK_TAG_PAIRS) {
+            val openIdx = text.indexOf(openTag, ignoreCase = true)
+            if (openIdx >= 0) {
+                val closeIdx = text.indexOf(closeTag, startIndex = openIdx + openTag.length, ignoreCase = true)
+                if (closeIdx < 0) return true
+            }
+        }
+        return false
+    }
+
+    private fun pass1AssistantText(followup: ToolFollowup, keepThinking: Boolean): String {
+        return if (keepThinking) {
             followup.pass1RawReply.trim()
         } else {
             stripThinking(followup.pass1RawReply)
@@ -240,9 +269,36 @@ object GgufEngine {
             }
         }
 
+        val isK2Horizon = isK2HorizonName(lower)
         val isNemotron = lower.contains("nemotron") || lower.contains("bolt")
         val isGemma = lower.contains("gemma")
         val isQwen = lower.contains("qwen")
+
+        if (isK2Horizon) {
+            // K2-Horizon-0.9B: IFM ChatML turn template; reasoning is always ON inside <ifm|think>...</ifm|think>
+            val sb = StringBuilder()
+            if (systemPrompt.isNotEmpty()) {
+                sb.append("<|ifm|im_start|>system\n").append(systemPrompt).append("<|ifm|im_end|>\n")
+            }
+            for ((role, msg) in cleanHistory) {
+                val tag = if (role == "assistant") "assistant" else "user"
+                sb.append("<|ifm|im_start|>").append(tag).append("\n").append(msg).append("<|ifm|im_end|>\n")
+            }
+            sb.append("<|ifm|im_start|>user\n").append(userText.trim()).append("<|ifm|im_end|>\n")
+            if (toolFollowup != null) {
+                val pass1 = pass1AssistantText(toolFollowup, keepThinking = true)
+                sb.append("<|ifm|im_start|>assistant\n").append(pass1).append("<|ifm|im_end|>\n")
+                sb.append("<|ifm|im_start|>user\n").append(buildToolDataMessage(toolFollowup.toolOutput)).append("<|ifm|im_end|>\n")
+            }
+            sb.append("<|ifm|im_start|>assistant\n<ifm|think>\n")
+
+            return BuiltPrompt(
+                text = sb.toString(),
+                prefillThinkTag = true,
+                extraStops = listOf("<|ifm|im_end|>", "<|im_end|>", "<|endoftext|>", "<eos>", "<turn|>"),
+                thinkOpener = "<ifm|think>\n"
+            )
+        }
 
         if (isNemotron) {
             // Nemotron 3.5 Bolt E2B / E4B: Gemma-4 based turn template with <turn|> stops
@@ -293,7 +349,8 @@ object GgufEngine {
             return BuiltPrompt(
                 text = sb.toString(),
                 prefillThinkTag = reasoningThinking,
-                extraStops = listOf("<turn|>", "<end_of_turn>", "<|tool_response>", "<eos>")
+                extraStops = listOf("<turn|>", "<end_of_turn>", "<|tool_response>", "<eos>"),
+                thinkOpener = "<think>\n"
             )
         }
 
@@ -365,7 +422,8 @@ object GgufEngine {
         return BuiltPrompt(
             text = sb.toString(),
             prefillThinkTag = prefillThink,
-            extraStops = listOf("<|im_end|>", "<|endoftext|>", "<turn|>")
+            extraStops = listOf("<|im_end|>", "<|endoftext|>", "<turn|>"),
+            thinkOpener = "<think>\n"
         )
     }
 
@@ -394,6 +452,9 @@ object GgufEngine {
                     return@execute
                 }
 
+                val modelName = loadedModelName.orEmpty()
+                val isK2Horizon = isK2HorizonName(modelName)
+
                 val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 val threads = prefs.getInt("threads", 4).coerceIn(1, 6)
                 val pinBig = threads <= 4
@@ -403,7 +464,7 @@ object GgufEngine {
                 val useCustom = prefs.getBoolean("custom_params", false)
                 val temp = if (useCustom) {
                     prefs.getString("temp", "0.3")?.toFloatOrNull()?.coerceIn(0f, 2f) ?: 0.3f
-                } else 0.3f
+                } else if (isK2Horizon) 0.6f else 0.3f
                 val topK = if (useCustom) {
                     prefs.getString("top_k", "40")?.toIntOrNull()?.coerceIn(0, 200) ?: 40
                 } else 40
@@ -420,7 +481,6 @@ object GgufEngine {
                     .map { it.trim() }
                     .filter { it.isNotEmpty() }
 
-                val modelName = loadedModelName.orEmpty()
                 val built = buildFormattedPrompt(
                     modelName = modelName,
                     systemPrompt = systemPrompt,
@@ -454,7 +514,7 @@ object GgufEngine {
                             if (!gotFirstToken) {
                                 gotFirstToken = true
                                 if (built.prefillThinkTag) {
-                                    val opener = "<think>\n"
+                                    val opener = built.thinkOpener
                                     sb.append(opener)
                                     mainHandler.post { onToken(opener) }
                                 }
@@ -472,10 +532,7 @@ object GgufEngine {
                                 }
                             }
 
-                            val full = sb.toString()
-                            val openIdx = full.indexOf("<think>", ignoreCase = true)
-                            val closeIdx = if (openIdx >= 0) full.indexOf("</think>", startIndex = openIdx + 7, ignoreCase = true) else -1
-                            val nextStage = if (openIdx >= 0 && closeIdx < 0) "thinking" else "answering"
+                            val nextStage = if (isInsideThinkingBlock(sb.toString())) "thinking" else "answering"
 
                             if (nextStage != currentStage) {
                                 currentStage = nextStage

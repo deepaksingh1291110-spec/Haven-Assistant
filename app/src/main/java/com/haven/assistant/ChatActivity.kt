@@ -541,10 +541,27 @@ class ChatActivity : ComponentActivity() {
         val insideThinking: Boolean
     )
 
+    private val thinkTagPairs = listOf(
+        "<ifm|think_faster>" to "</ifm|think_faster>",
+        "<ifm|think_fast>" to "</ifm|think_fast>",
+        "<ifm|think>" to "</ifm|think>",
+        "<think_faster>" to "</think_faster>",
+        "<think_fast>" to "</think_fast>",
+        "<think>" to "</think>"
+    )
+
     private fun splitThinking(raw: String): SplitReply {
-        val openTag = "<think>"
-        val closeTag = "</think>"
-        val openIdx = raw.indexOf(openTag, ignoreCase = true)
+        var openIdx = -1
+        var openTag = ""
+        var closeTag = ""
+        for ((openCandidate, closeCandidate) in thinkTagPairs) {
+            val idx = raw.indexOf(openCandidate, ignoreCase = true)
+            if (idx >= 0 && (openIdx < 0 || idx < openIdx)) {
+                openIdx = idx
+                openTag = openCandidate
+                closeTag = closeCandidate
+            }
+        }
         if (openIdx < 0) {
             return SplitReply(thinking = "", answer = raw, hasThinking = false, insideThinking = false)
         }
