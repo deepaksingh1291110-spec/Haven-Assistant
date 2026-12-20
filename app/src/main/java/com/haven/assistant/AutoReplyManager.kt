@@ -31,6 +31,8 @@ object AutoReplyManager {
     const val KEY_AUTO_REPLY_WHITELIST = "auto_reply_whitelist"
 
     private const val MAX_HISTORY_MESSAGES = 10
+    private const val MAX_MESSAGE_CHARS = 400
+    private const val MAX_MESSAGE_LINES = 8
     private const val AI_LABEL = "\n\n— Sent by Haven AI"
     private const val DEBOUNCE_MS = 6_000L
     private const val BUSY_RETRY_MS = 5_000L
@@ -67,6 +69,47 @@ object AutoReplyManager {
         "login code", "security code", "cvv", "upi pin", "password",
         "credited", "debited", "a/c", "account balance"
     )
+
+    private val mediaPlaceholderPrefixes = listOf(
+        "📷", "📸", "🎥", "🎬", "📹", "📄", "📎", "📁", "🎤", "🎙", "🎵", "🎶",
+        "🔊", "📍", "👤", "🖼", "💟", "📊"
+    )
+
+    private val mediaPlaceholderTexts = setOf(
+        "photo", "image", "video", "gif", "sticker", "audio",
+        "voice message", "voice note", "document", "file", "contact",
+        "location", "live location", "poll", "album",
+        "missed voice call", "missed video call", "incoming voice call", "incoming video call"
+    )
+
+    private val fileExtensionRegex = Regex(
+        """\.(pdf|doc|docx|xls|xlsx|ppt|pptx|zip|rar|7z|apk|mp3|mp4|wav|m4a|mkv|mov|avi|epub|csv|json|xml)(\s|\(|$|[.,!?])""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun isTooLong(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.length > MAX_MESSAGE_CHARS) return true
+        val lines = trimmed.count { it == '\n' } + 1
+        return lines > MAX_MESSAGE_LINES
+    }
+
+    private fun isMediaOrFileMessage(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        if (mediaPlaceholderPrefixes.any { trimmed.startsWith(it) }) return true
+        val lower = trimmed.lowercase(Locale.ROOT)
+        if (mediaPlaceholderTexts.contains(lower)) return true
+        // Catch patterns like "Photo (2)", "Document • 3 pages", "Voice message (0:15)", "3 photos"
+        if (mediaPlaceholderTexts.any { lower.startsWith("$it ") || lower.startsWith("$it(") || lower.startsWith("$it:") }) {
+            return true
+        }
+        if (Regex("""^\d+\s+(photo|photos|image|images|video|videos|file|files|document|documents)$""").matches(lower)) {
+            return true
+        }
+        if (fileExtensionRegex.containsMatchIn(lower)) return true
+        return false
+    }
 
     fun isEnabled(context: Context): Boolean {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -142,6 +185,18 @@ object AutoReplyManager {
         // Skip sensitive OTP / verification / bank alerts
         val lowerText = msg.text.lowercase(Locale.ROOT)
         if (blockedKeywords.any { lowerText.contains(it) }) return
+
+        // Skip huge pasted text (e.g., long book excerpts) to protect context window & RAM
+        if (isTooLong(msg.text)) {
+            CommandLog.add(context, "${msg.sender}: ${msg.text.take(80)}...", "auto_reply", "too_long", "skipped")
+            return
+        }
+
+        // Skip media & file notifications (photos, videos, voice notes, PDFs, APKs, etc.)
+        if (isMediaOrFileMessage(msg.text)) {
+            CommandLog.add(context, "${msg.sender}: ${msg.text.take(80)}", "auto_reply", "media_or_file", "skipped")
+            return
+        }
 
         // Optional whitelist check: empty whitelist allows all 1-on-1 senders.
         val whitelist = getWhitelist(context)
@@ -289,6 +344,13 @@ object AutoReplyManager {
         }
         if (!hasRateBudget(appKey)) {
             releaseWakeLock()
+            return
+        }
+
+        // Re-check combined rapid messages so 5 merged texts never blow up the context window
+        if (isTooLong(incomingMessages)) {
+            releaseWakeLock()
+            CommandLog.add(context, "$sender: ${incomingMessages.take(80)}...", "auto_reply", "too_long_combined", "skipped")
             return
         }
 
