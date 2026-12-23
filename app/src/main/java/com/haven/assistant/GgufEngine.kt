@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import org.json.JSONObject
 import java.io.File
+import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -36,7 +37,9 @@ object GgufEngine {
         val genTokens: Int = 0,
         val genMs: Double = 0.0,
         val tokensPerSec: Double = 0.0,
-        val stopped: Boolean = false
+        val stopped: Boolean = false,
+        val kvReused: Int = 0,
+        val kvDisk: Boolean = false
     )
 
     data class ToolFollowup(
@@ -53,7 +56,8 @@ object GgufEngine {
         val text: String,
         val prefillThinkTag: Boolean,
         val extraStops: List<String>,
-        val thinkOpener: String = "<think>\n"
+        val thinkOpener: String = "<think>\n",
+        val cachePrefix: String = ""
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -315,11 +319,16 @@ object GgufEngine {
             }
             sb.append("<|ifm|im_start|>assistant\n<ifm|think>\n")
 
+            val sysPrefix = if (systemPrompt.isNotEmpty()) {
+                "<|ifm|im_start|>system\n$systemPrompt<|ifm|im_end|>\n"
+            } else ""
+
             return BuiltPrompt(
                 text = sb.toString(),
                 prefillThinkTag = true,
                 extraStops = listOf("<|ifm|im_end|>", "<|im_end|>", "<|endoftext|>", "<eos>", "<turn|>"),
-                thinkOpener = "<ifm|think>\n"
+                thinkOpener = "<ifm|think>\n",
+                cachePrefix = sysPrefix
             )
         }
 
@@ -369,11 +378,16 @@ object GgufEngine {
                 sb.append("<think>\n")
             }
 
+            val sysPrefix = if (sysHeader.isNotEmpty()) {
+                "<|turn>user\n$sysHeader\n\n"
+            } else ""
+
             return BuiltPrompt(
                 text = sb.toString(),
                 prefillThinkTag = reasoningThinking,
                 extraStops = listOf("<turn|>", "<end_of_turn>", "<|tool_response>", "<eos>"),
-                thinkOpener = "<think>\n"
+                thinkOpener = "<think>\n",
+                cachePrefix = sysPrefix
             )
         }
 
@@ -408,10 +422,15 @@ object GgufEngine {
                 }
                 sb.append("<start_of_turn>model\n")
             }
+            val sysPrefix = if (systemPrompt.isNotEmpty()) {
+                "<start_of_turn>user\n$systemPrompt\n\n"
+            } else ""
+
             return BuiltPrompt(
                 text = sb.toString(),
                 prefillThinkTag = false,
-                extraStops = listOf("<end_of_turn>", "<turn|>", "<eos>")
+                extraStops = listOf("<end_of_turn>", "<turn|>", "<eos>"),
+                cachePrefix = sysPrefix
             )
         }
 
@@ -442,11 +461,16 @@ object GgufEngine {
             }
         }
 
+        val sysPrefix = if (systemPrompt.isNotEmpty()) {
+            "<|im_start|>system\n$systemPrompt<|im_end|>\n"
+        } else ""
+
         return BuiltPrompt(
             text = sb.toString(),
             prefillThinkTag = prefillThink,
             extraStops = listOf("<|im_end|>", "<|endoftext|>", "<turn|>"),
-            thinkOpener = "<think>\n"
+            thinkOpener = "<think>\n",
+            cachePrefix = sysPrefix
         )
     }
 
@@ -515,6 +539,7 @@ object GgufEngine {
                     toolFollowup = toolFollowup
                 )
                 val stopList = (userStops + built.extraStops).distinct()
+                val kvCacheFile = buildKvCacheFile(appCtx, loadedModelPath, loadedCtx, built.cachePrefix)
 
                 mainHandler.post { onStatus("$shortName \u2022 Reading...") }
 
@@ -532,6 +557,8 @@ object GgufEngine {
                     seed,
                     threads,
                     pinBig,
+                    kvCacheFile,
+                    built.cachePrefix,
                     object : TokenCallback {
                         override fun onToken(piece: String) {
                             if (hitStop) return
@@ -586,6 +613,30 @@ object GgufEngine {
         }
     }
 
+    private fun buildKvCacheFile(context: Context, modelPath: String?, ctxTokens: Int, cachePrefix: String): String {
+        if (modelPath.isNullOrEmpty() || cachePrefix.isEmpty()) return ""
+        return try {
+            val modelFile = File(modelPath)
+            if (!modelFile.exists()) return ""
+            val dir = File(context.cacheDir, "kv_cache").apply { mkdirs() }
+
+            // Keep cache folder small (max 6 snapshots)
+            val existing = dir.listFiles { f -> f.isFile && f.extension == "bin" }?.sortedBy { it.lastModified() }.orEmpty()
+            if (existing.size > 6) {
+                for (old in existing.take(existing.size - 6)) {
+                    runCatching { old.delete() }
+                }
+            }
+
+            val key = "${modelFile.name}|${modelFile.length()}|$ctxTokens|$cachePrefix"
+            val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
+            val hex = digest.take(8).joinToString("") { "%02x".format(it) }
+            File(dir, "kv_$hex.bin").absolutePath
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
     private fun parseStats(modelName: String, modelDesc: String, rawJson: String): Stats {
         return try {
             val j = JSONObject(rawJson)
@@ -598,7 +649,9 @@ object GgufEngine {
                 genTokens = j.optInt("gen_tokens", 0),
                 genMs = j.optDouble("gen_ms", 0.0),
                 tokensPerSec = j.optDouble("tokens_per_sec", 0.0),
-                stopped = j.optBoolean("stopped", false)
+                stopped = j.optBoolean("stopped", false),
+                kvReused = j.optInt("kv_reused", 0),
+                kvDisk = j.optBoolean("kv_disk", false)
             )
         } catch (_: Throwable) {
             Stats(modelName = modelName, modelDesc = modelDesc)
@@ -627,6 +680,8 @@ object GgufEngine {
         seed: Long,
         nThreads: Int,
         pinBig: Boolean,
+        kvCacheFile: String,
+        kvCachePrefix: String,
         callback: TokenCallback
     ): Boolean
 }
