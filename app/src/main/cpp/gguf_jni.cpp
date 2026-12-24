@@ -1,8 +1,6 @@
 #include <jni.h>
 #include <android/log.h>
-#include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -27,43 +25,13 @@ llama_model* g_model = nullptr;
 llama_context* g_ctx = nullptr;
 const llama_vocab* g_vocab = nullptr;
 bool g_backend_ready = false;
-bool g_supports_kv_reuse = false;
 
 std::atomic<bool> g_stop_flag{false};
 
 std::string g_model_desc = "none";
 std::string g_last_stats = "{}";
-std::vector<llama_token> g_last_tokens;
 int g_n_ctx = 2048;
 int g_n_threads = 4;
-
-std::string to_lower_copy(const std::string& s) {
-    std::string out = s;
-    std::transform(out.begin(), out.end(), out.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return out;
-}
-
-bool detect_kv_reuse_support(llama_context* ctx, const std::string& model_desc) {
-    if (!ctx) return false;
-    const std::string lower = to_lower_copy(model_desc);
-    // Recurrent / hybrid state models (Mamba, RWKV, LFM2) do not safely support partial KV trimming.
-    if (lower.find("mamba") != std::string::npos ||
-        lower.find("rwkv") != std::string::npos ||
-        lower.find("lfm2") != std::string::npos ||
-        lower.find("jamba") != std::string::npos) {
-        return false;
-    }
-    return llama_memory_can_shift(llama_get_memory(ctx));
-}
-
-bool file_exists(const std::string& path) {
-    if (path.empty()) return false;
-    FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) return false;
-    std::fclose(f);
-    return true;
-}
 
 // Detect fastest CPU cluster (big/prime cores) dynamically.
 // On Snapdragon 6 Gen 4 (Realme P3), this picks cores 4-7 (Cortex-A720, mask 0xf0).
@@ -126,8 +94,6 @@ void free_locked() {
     }
     g_vocab = nullptr;
     g_model_desc = "none";
-    g_supports_kv_reuse = false;
-    g_last_tokens.clear();
 }
 
 // Check if byte sequence ends on a complete UTF-8 character boundary
@@ -167,12 +133,22 @@ jstring to_jstring_utf8(JNIEnv* env, const std::string& s) {
     return result;
 }
 
+// GetStringUTFChars would break emoji, so ask Java for real UTF-8 bytes.
 std::string from_jstring(JNIEnv* env, jstring js) {
     if (!js) return "";
-    const char* chars = env->GetStringUTFChars(js, nullptr);
-    if (!chars) return "";
-    std::string out(chars);
-    env->ReleaseStringUTFChars(js, chars);
+    jclass str_cls = env->FindClass("java/lang/String");
+    jmethodID get_bytes = env->GetMethodID(str_cls, "getBytes", "(Ljava/lang/String;)[B");
+    jstring utf8 = env->NewStringUTF("UTF-8");
+    jbyteArray bytes = static_cast<jbyteArray>(env->CallObjectMethod(js, get_bytes, utf8));
+    env->DeleteLocalRef(utf8);
+    env->DeleteLocalRef(str_cls);
+    if (!bytes) return "";
+    const jsize length = env->GetArrayLength(bytes);
+    std::string out(static_cast<size_t>(length), '\0');
+    if (length > 0) {
+        env->GetByteArrayRegion(bytes, 0, length, reinterpret_cast<jbyte*>(&out[0]));
+    }
+    env->DeleteLocalRef(bytes);
     return out;
 }
 
@@ -193,27 +169,12 @@ std::string token_to_bytes(const llama_vocab* vocab, llama_token tok) {
     return "";
 }
 
-bool decode_range(llama_context* ctx, const std::vector<llama_token>& tokens, int start, int end, int chunk_size) {
-    for (int pos = start; pos < end; pos += chunk_size) {
-        if (g_stop_flag.load()) {
-            return true;
-        }
-        int take = std::min(chunk_size, end - pos);
-        llama_batch batch = llama_batch_get_one(const_cast<llama_token*>(tokens.data() + pos), take);
-        if (llama_decode(ctx, batch) != 0) {
-            LOGE("Prompt decode failed at pos=%d", pos);
-            return false;
-        }
-    }
-    return true;
-}
-
 } // namespace
 
 extern "C" {
 
 JNIEXPORT jboolean JNICALL
-Java_com_haven_assistant_GgufEngine_nativeLoad(
+Java_com_haven_assistant_ai_llm_GgufNative_nativeLoad(
     JNIEnv* env,
     jobject /*thiz*/,
     jstring j_path,
@@ -258,7 +219,7 @@ Java_com_haven_assistant_GgufEngine_nativeLoad(
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = static_cast<uint32_t>(g_n_ctx);
     cparams.n_batch = 512;
-    cparams.n_ubatch = 512;
+    cparams.n_ubatch = 256;
     cparams.n_threads = g_n_threads;
     cparams.n_threads_batch = g_n_threads;
     cparams.no_perf = true;
@@ -273,16 +234,12 @@ Java_com_haven_assistant_GgufEngine_nativeLoad(
     char desc_buf[256] = {0};
     llama_model_desc(g_model, desc_buf, sizeof(desc_buf));
     g_model_desc = desc_buf;
-    g_supports_kv_reuse = detect_kv_reuse_support(g_ctx, g_model_desc);
-    g_last_tokens.clear();
-
-    LOGI("Loaded model: %s (ctx=%d, threads=%d, kv_reuse=%s)",
-         g_model_desc.c_str(), g_n_ctx, g_n_threads, g_supports_kv_reuse ? "on" : "off");
+    LOGI("Loaded model: %s (ctx=%d, threads=%d)", g_model_desc.c_str(), g_n_ctx, g_n_threads);
     return JNI_TRUE;
 }
 
 JNIEXPORT void JNICALL
-Java_com_haven_assistant_GgufEngine_nativeUnload(
+Java_com_haven_assistant_ai_llm_GgufNative_nativeUnload(
     JNIEnv* /*env*/,
     jobject /*thiz*/
 ) {
@@ -293,7 +250,7 @@ Java_com_haven_assistant_GgufEngine_nativeUnload(
 }
 
 JNIEXPORT void JNICALL
-Java_com_haven_assistant_GgufEngine_nativeStop(
+Java_com_haven_assistant_ai_llm_GgufNative_nativeStop(
     JNIEnv* /*env*/,
     jobject /*thiz*/
 ) {
@@ -301,7 +258,7 @@ Java_com_haven_assistant_GgufEngine_nativeStop(
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_haven_assistant_GgufEngine_nativeIsLoaded(
+Java_com_haven_assistant_ai_llm_GgufNative_nativeIsLoaded(
     JNIEnv* /*env*/,
     jobject /*thiz*/
 ) {
@@ -310,7 +267,7 @@ Java_com_haven_assistant_GgufEngine_nativeIsLoaded(
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_haven_assistant_GgufEngine_nativeGetModelDesc(
+Java_com_haven_assistant_ai_llm_GgufNative_nativeGetModelDesc(
     JNIEnv* env,
     jobject /*thiz*/
 ) {
@@ -319,7 +276,7 @@ Java_com_haven_assistant_GgufEngine_nativeGetModelDesc(
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_haven_assistant_GgufEngine_nativeGetLastStats(
+Java_com_haven_assistant_ai_llm_GgufNative_nativeGetLastStats(
     JNIEnv* env,
     jobject /*thiz*/
 ) {
@@ -328,7 +285,7 @@ Java_com_haven_assistant_GgufEngine_nativeGetLastStats(
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_haven_assistant_GgufEngine_nativeGenerateStream(
+Java_com_haven_assistant_ai_llm_GgufNative_nativeGenerateStream(
     JNIEnv* env,
     jobject /*thiz*/,
     jstring j_prompt,
@@ -339,8 +296,6 @@ Java_com_haven_assistant_GgufEngine_nativeGenerateStream(
     jlong seed,
     jint n_threads,
     jboolean pin_big,
-    jstring j_kv_cache_file,
-    jstring j_kv_cache_prefix,
     jobject callback
 ) {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -358,10 +313,12 @@ Java_com_haven_assistant_GgufEngine_nativeGenerateStream(
     int active_threads = (n_threads > 0) ? n_threads : g_n_threads;
     llama_set_n_threads(g_ctx, active_threads, active_threads);
 
+    // Safe full memory/state reset: works cleanly for Transformers, LFM2, and Mamba2
+    llama_memory_clear(llama_get_memory(g_ctx), true);
+
     const std::string prompt = from_jstring(env, j_prompt);
-    const std::string kv_cache_file = from_jstring(env, j_kv_cache_file);
-    const std::string kv_cache_prefix = from_jstring(env, j_kv_cache_prefix);
-    const int n_max_prompt = std::max(64, g_n_ctx - 64);
+    const int reserve = std::min(std::max(static_cast<int>(max_tokens), 256), g_n_ctx / 2);
+    const int n_max_prompt = std::max(64, g_n_ctx - reserve);
 
     // Tokenize prompt
     int n_est = -llama_tokenize(g_vocab, prompt.c_str(), static_cast<int>(prompt.size()),
@@ -379,39 +336,14 @@ Java_com_haven_assistant_GgufEngine_nativeGenerateStream(
         LOGE("Tokenize produced no tokens");
         return JNI_FALSE;
     }
-    if (n_prompt > n_max_prompt) {
-        n_prompt = n_max_prompt;
-    }
     prompt_tokens.resize(static_cast<size_t>(n_prompt));
-
-    // Determine exact token length of cacheable system-prompt prefix (if any)
-    int n_sys_prefix = 0;
-    if (g_supports_kv_reuse &&
-        !kv_cache_file.empty() &&
-        !kv_cache_prefix.empty() &&
-        prompt.rfind(kv_cache_prefix, 0) == 0) {
-        int s_est = -llama_tokenize(g_vocab, kv_cache_prefix.c_str(),
-                                    static_cast<int>(kv_cache_prefix.size()),
-                                    nullptr, 0, true, true);
-        if (s_est > 0 && s_est < n_prompt) {
-            std::vector<llama_token> sys_tokens(static_cast<size_t>(s_est));
-            int n_sys = llama_tokenize(g_vocab, kv_cache_prefix.c_str(),
-                                       static_cast<int>(kv_cache_prefix.size()),
-                                       sys_tokens.data(), static_cast<int>(sys_tokens.size()),
-                                       true, true);
-            if (n_sys > 0 && n_sys < n_prompt) {
-                bool match = true;
-                for (int i = 0; i < n_sys; ++i) {
-                    if (sys_tokens[static_cast<size_t>(i)] != prompt_tokens[static_cast<size_t>(i)]) {
-                        match = false;
-                        break;
-                    }
-                }
-                if (match) {
-                    n_sys_prefix = n_sys;
-                }
-            }
-        }
+    if (n_prompt > n_max_prompt) {
+        // Drop from the middle: the system prompt is first, the latest message is last.
+        const int head = n_max_prompt / 4;
+        const int excess = n_prompt - n_max_prompt;
+        prompt_tokens.erase(prompt_tokens.begin() + head,
+                            prompt_tokens.begin() + head + excess);
+        n_prompt = n_max_prompt;
     }
 
     jclass cb_cls = env->GetObjectClass(callback);
@@ -438,110 +370,23 @@ Java_com_haven_assistant_GgufEngine_nativeGenerateStream(
     }
 
     auto t0 = std::chrono::steady_clock::now();
-    llama_memory_t mem = llama_get_memory(g_ctx);
-    int n_keep = 0;
-    bool loaded_from_disk = false;
 
-    // 1. Try fast in-RAM KV prefix reuse (0 ms I/O)
-    if (g_supports_kv_reuse && !g_last_tokens.empty()) {
-        int max_common = std::min(static_cast<int>(g_last_tokens.size()), n_prompt - 1);
-        int common = 0;
-        while (common < max_common &&
-               g_last_tokens[static_cast<size_t>(common)] == prompt_tokens[static_cast<size_t>(common)]) {
-            common++;
+    // Prefill prompt in chunks of 256 tokens
+    const int chunk_size = 256;
+    for (int pos = 0; pos < n_prompt; pos += chunk_size) {
+        if (g_stop_flag.load()) {
+            llama_sampler_free(smpl);
+            env->DeleteLocalRef(cb_cls);
+            return JNI_TRUE;
         }
-        if (common > 0) {
-            if (llama_memory_seq_rm(mem, 0, common, -1)) {
-                n_keep = common;
-                LOGI("KV RAM hit: reused %d/%d tokens", n_keep, n_prompt);
-            } else {
-                llama_memory_clear(mem, true);
-                g_last_tokens.clear();
-            }
-        } else {
-            llama_memory_clear(mem, true);
-            g_last_tokens.clear();
+        int take = std::min(chunk_size, n_prompt - pos);
+        llama_batch batch = llama_batch_get_one(prompt_tokens.data() + pos, take);
+        if (llama_decode(g_ctx, batch) != 0) {
+            LOGE("Prompt decode failed at pos=%d", pos);
+            llama_sampler_free(smpl);
+            env->DeleteLocalRef(cb_cls);
+            return JNI_FALSE;
         }
-    }
-
-    // 2. If cold (n_keep == 0), try loading saved system-prompt KV snapshot from disk
-    if (g_supports_kv_reuse && n_keep == 0 && n_sys_prefix > 0 && file_exists(kv_cache_file)) {
-        std::vector<llama_token> loaded_tokens(static_cast<size_t>(n_sys_prefix));
-        size_t loaded_count = 0;
-        llama_memory_clear(mem, true);
-        size_t read_bytes = llama_state_seq_load_file(
-            g_ctx,
-            kv_cache_file.c_str(),
-            0,
-            loaded_tokens.data(),
-            loaded_tokens.size(),
-            &loaded_count
-        );
-        bool prefix_ok = (read_bytes > 0 && loaded_count == static_cast<size_t>(n_sys_prefix));
-        if (prefix_ok) {
-            for (int i = 0; i < n_sys_prefix; ++i) {
-                if (loaded_tokens[static_cast<size_t>(i)] != prompt_tokens[static_cast<size_t>(i)]) {
-                    prefix_ok = false;
-                    break;
-                }
-            }
-        }
-        if (prefix_ok) {
-            n_keep = n_sys_prefix;
-            loaded_from_disk = true;
-            LOGI("KV disk hit: loaded %d/%d tokens (%zu bytes)", n_keep, n_prompt, read_bytes);
-        } else {
-            llama_memory_clear(mem, true);
-        }
-    }
-
-    // 3. No KV reuse possible -> clean full reset
-    if (n_keep == 0) {
-        llama_memory_clear(mem, true);
-        g_last_tokens.clear();
-    }
-
-    // Prefill prompt in chunks of 512 tokens (matches n_batch / n_ubatch = 512)
-    const int chunk_size = 512;
-    bool decode_ok = true;
-
-    // Save fresh system-prompt KV snapshot right after decoding its prefix
-    if (g_supports_kv_reuse && n_keep == 0 && n_sys_prefix > 0 && !kv_cache_file.empty()) {
-        decode_ok = decode_range(g_ctx, prompt_tokens, 0, n_sys_prefix, chunk_size);
-        if (decode_ok && !g_stop_flag.load()) {
-            size_t saved_bytes = llama_state_seq_save_file(
-                g_ctx,
-                kv_cache_file.c_str(),
-                0,
-                prompt_tokens.data(),
-                static_cast<size_t>(n_sys_prefix)
-            );
-            LOGI("KV disk save: %d tokens (%zu bytes) -> %s",
-                 n_sys_prefix, saved_bytes, kv_cache_file.c_str());
-            decode_ok = decode_range(g_ctx, prompt_tokens, n_sys_prefix, n_prompt, chunk_size);
-        }
-    } else {
-        decode_ok = decode_range(g_ctx, prompt_tokens, n_keep, n_prompt, chunk_size);
-    }
-
-    if (!decode_ok) {
-        g_last_tokens.clear();
-        llama_memory_clear(mem, true);
-        llama_sampler_free(smpl);
-        env->DeleteLocalRef(cb_cls);
-        return JNI_FALSE;
-    }
-
-    if (g_stop_flag.load()) {
-        g_last_tokens.clear();
-        llama_memory_clear(mem, true);
-        llama_sampler_free(smpl);
-        env->DeleteLocalRef(cb_cls);
-        return JNI_TRUE;
-    }
-
-    if (g_supports_kv_reuse) {
-        g_last_tokens = prompt_tokens;
     }
 
     auto t1 = std::chrono::steady_clock::now();
@@ -567,6 +412,10 @@ Java_com_haven_assistant_GgufEngine_nativeGenerateStream(
                 jstring jt = to_jstring_utf8(env, utf8_buf);
                 if (jt) {
                     env->CallVoidMethod(callback, on_token, jt);
+                    if (env->ExceptionCheck()) {
+                        env->ExceptionClear();
+                        g_stop_flag.store(true);
+                    }
                     env->DeleteLocalRef(jt);
                 }
                 utf8_buf.clear();
@@ -576,12 +425,7 @@ Java_com_haven_assistant_GgufEngine_nativeGenerateStream(
         llama_batch next_batch = llama_batch_get_one(&curr_tok, 1);
         if (llama_decode(g_ctx, next_batch) != 0) {
             LOGE("Token decode failed at gen=%d", n_gen);
-            g_last_tokens.clear();
-            llama_memory_clear(mem, true);
             break;
-        }
-        if (g_supports_kv_reuse) {
-            g_last_tokens.push_back(curr_tok);
         }
         n_gen++;
     }
@@ -591,6 +435,10 @@ Java_com_haven_assistant_GgufEngine_nativeGenerateStream(
         jstring jt = to_jstring_utf8(env, utf8_buf);
         if (jt) {
             env->CallVoidMethod(callback, on_token, jt);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                g_stop_flag.store(true);
+            }
             env->DeleteLocalRef(jt);
         }
     }
@@ -599,15 +447,12 @@ Java_com_haven_assistant_GgufEngine_nativeGenerateStream(
     double prompt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     double gen_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
     double tps = (gen_ms > 0.0 && n_gen > 0) ? (n_gen / (gen_ms / 1000.0)) : 0.0;
-    int decoded_prompt = std::max(0, n_prompt - n_keep);
-    double pp_tps = (prompt_ms > 0.0 && decoded_prompt > 0) ? (decoded_prompt / (prompt_ms / 1000.0)) : 0.0;
+    double pp_tps = (prompt_ms > 0.0 && n_prompt > 0) ? (n_prompt / (prompt_ms / 1000.0)) : 0.0;
 
     std::ostringstream oss;
     oss.precision(2);
     oss << std::fixed
         << "{\"prompt_tokens\":" << n_prompt
-        << ",\"kv_reused\":" << n_keep
-        << ",\"kv_disk\":" << (loaded_from_disk ? "true" : "false")
         << ",\"prompt_ms\":" << prompt_ms
         << ",\"prompt_tps\":" << pp_tps
         << ",\"gen_tokens\":" << n_gen

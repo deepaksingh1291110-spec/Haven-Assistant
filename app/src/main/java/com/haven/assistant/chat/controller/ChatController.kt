@@ -1,0 +1,500 @@
+package com.haven.assistant.chat.controller
+
+import android.content.Context
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import com.haven.assistant.ai.llm.GgufEngine
+import com.haven.assistant.ai.llm.ThinkingParser
+import com.haven.assistant.ai.llm.ToolFollowup
+import com.haven.assistant.ai.stt.SttEngine
+import com.haven.assistant.chat.data.ChatSession
+import com.haven.assistant.chat.data.ChatStore
+import com.haven.assistant.core.config.AssistantPrefs
+import com.haven.assistant.core.logging.CommandLog
+import com.haven.assistant.core.logging.ModelStats
+import com.haven.assistant.tools.ToolEngine
+import com.haven.assistant.tools.model.DraftReply
+import com.haven.assistant.tools.model.ToolResult
+import com.haven.assistant.voice.BackgroundVoiceListener
+import com.haven.assistant.voice.VoiceRecorder
+import java.util.Locale
+
+/** One bubble on screen. The screen redraws when a property changes. */
+class ChatItem(val isUser: Boolean, text: String = "", thinking: String = "") {
+    var text by mutableStateOf(text)
+    var thinking by mutableStateOf(thinking)
+    var thinkingExpanded by mutableStateOf(false)
+
+    /** The small status or speed line under a model reply. */
+    var meta by mutableStateOf("")
+
+    /** A reply waiting for Send or Cancel. */
+    var draft by mutableStateOf<DraftReply?>(null)
+
+    /** True if Edit and Resend should be shown. */
+    var canRetry by mutableStateOf(false)
+
+    internal var chat: Conversation? = null
+    internal var question: ChatItem? = null
+    internal var userToggled = false
+}
+
+/** Which saved chat a message belongs to, even after the user opens another one. */
+internal class Conversation(val isAssistant: Boolean, var sessionId: String?) {
+    var erased = false
+
+    fun isSameAs(other: Conversation): Boolean =
+        this === other ||
+            (isAssistant && other.isAssistant) ||
+            (sessionId != null && sessionId == other.sessionId)
+}
+
+/**
+ * The logic of the chat screen: chats, sending, the model and tool loop, and the chat mic.
+ * Call everything on the main thread.
+ */
+class ChatController(context: Context) {
+
+    private val app = context.applicationContext
+    private var current by mutableStateOf(Conversation(isAssistant = true, sessionId = null))
+
+    /** The chat the model is replying in, or null when idle. */
+    private var running: Conversation? = null
+    private var stopRequested = false
+
+    val items = mutableStateListOf<ChatItem>()
+    var sessions by mutableStateOf<List<ChatSession>>(emptyList())
+        private set
+    var input by mutableStateOf("")
+    var status by mutableStateOf("")
+        private set
+    var assistantEnabled by mutableStateOf(true)
+        private set
+    var isGenerating by mutableStateOf(false)
+        private set
+    var isRecording by mutableStateOf(false)
+        private set
+
+    /** A short message to show once, such as a toast. */
+    var notice by mutableStateOf<String?>(null)
+
+    val currentSessionId: String? get() = current.sessionId
+
+    init {
+        openAssistant()
+        refreshStatus()
+    }
+
+    // ---- Chats ----
+
+    fun openAssistant() {
+        current = Conversation(isAssistant = true, sessionId = null)
+        show(ChatStore.getAssistantHistory(app).map { it.role to it.text })
+        if (items.isEmpty()) showWelcome()
+    }
+
+    fun openSession(sessionId: String) {
+        val session = ChatStore.getSession(app, sessionId) ?: return
+        current = Conversation(isAssistant = false, sessionId = session.id)
+        show(session.messages.map { it.role to it.text })
+    }
+
+    fun newChat() {
+        current = Conversation(isAssistant = false, sessionId = null)
+        items.clear()
+    }
+
+    fun refreshSessions() {
+        sessions = ChatStore.listSessions(app)
+    }
+
+    fun clearAllSessions() {
+        ChatStore.clearSessions(app)
+        running?.let { if (!it.isAssistant) it.erased = true }
+        if (!current.isAssistant) newChat()
+        refreshSessions()
+    }
+
+    // ---- Sending ----
+
+    fun send() {
+        val text = input.trim()
+        if (text.isEmpty()) return
+        if (GgufEngine.isGenerating()) {
+            // Only our own reply may be stopped, never an auto reply that is being written.
+            if (isGenerating) {
+                stop()
+            } else {
+                notice = "The model is busy with another reply. Try again soon."
+            }
+            return
+        }
+        input = ""
+        if (isDeleteCommand(text)) {
+            deleteCurrentChat()
+            return
+        }
+
+        items.forEach { it.canRetry = false }
+        val question = ChatItem(isUser = true, text = text)
+        items.add(question)
+        // Typed chat goes straight to the model. Without one, the rules answer.
+        if (usesModel()) replyWithModel(question, current) else replyWithRules(text, current)
+    }
+
+    fun stop() {
+        if (!isGenerating) return
+        stopRequested = true
+        GgufEngine.stop()
+    }
+
+    fun edit(reply: ChatItem) {
+        val question = reply.question ?: return
+        items.remove(reply)
+        items.remove(question)
+        input = question.text
+    }
+
+    fun resend(reply: ChatItem) {
+        val question = reply.question ?: return
+        val chat = reply.chat ?: return
+        if (GgufEngine.isGenerating()) return
+        items.remove(reply)
+        replyWithModel(question, chat)
+    }
+
+    fun toggleThinking(item: ChatItem) {
+        item.userToggled = true
+        item.thinkingExpanded = !item.thinkingExpanded
+    }
+
+    fun confirmDraft(item: ChatItem) {
+        val draft = item.draft ?: return
+        val chat = item.chat ?: return
+        // Cleared first, so a double tap cannot send twice.
+        item.draft = null
+        val result = ToolEngine.executeConfirmedReply(app, draft)
+        item.text = result.answer
+        save(chat, "assistant", result.answer)
+    }
+
+    fun cancelDraft(item: ChatItem) {
+        val draft = item.draft ?: return
+        item.draft = null
+        item.text = "Draft reply to ${draft.sender} cancelled."
+    }
+
+    private fun replyWithRules(text: String, chat: Conversation) {
+        val result = ToolEngine.handleInput(app, text)
+        items.add(resultItem(result, chat))
+        save(chat, "user", text)
+        // A draft is saved only after it is sent.
+        if (result.draftReply == null) save(chat, "assistant", result.answer)
+    }
+
+    // Pass 1: the model answers, or asks for a tool with JSON.
+    private fun replyWithModel(question: ChatItem, chat: Conversation) {
+        val userText = question.text
+        val history = ChatStore.getModelHistory(app, chat.isAssistant, chat.sessionId)
+        val reply = ChatItem(isUser = false)
+        reply.chat = chat
+        reply.question = question
+        reply.meta = "Starting the model..."
+        reply.thinkingExpanded = true
+        items.add(reply)
+        stopRequested = false
+
+        generate(
+            userText = userText,
+            history = history,
+            followup = null,
+            chat = chat,
+            reply = reply,
+            thinkingBefore = "",
+        ) { output, stats, error ->
+            val parsed = ThinkingParser.parse(output)
+            val stopped = stopRequested || stats?.stopped == true
+            reply.thinking = parsed.thinking
+            if (error != null) {
+                reply.text = parsed.answer.ifEmpty { "GGUF error: $error" }
+                reply.meta = error
+                CommandLog.addGguf(app, userText, "generate", "error", stats)
+                return@generate
+            }
+
+            val answer = parsed.answer.trim()
+            val tool = if (stopped || answer.isEmpty()) {
+                null
+            } else {
+                ToolEngine.executeModelJson(app, answer, userText)
+            }
+            val action = if (tool != null) "tool_exec" else "generate"
+            CommandLog.addGguf(app, userText, action, if (stopped) "stopped" else "ok", stats)
+
+            if (tool != null && !tool.skipModelFollowup) {
+                followUp(question, reply, history, output, tool)
+                return@generate
+            }
+
+            reply.text = tool?.answer ?: answer
+            reply.draft = tool?.draftReply
+            reply.meta = metaLine(stats, stopped)
+            if (stopped) {
+                if (reply.text.isEmpty()) reply.text = "(stopped)"
+                reply.canRetry = true
+            } else if (reply.text.isNotEmpty()) {
+                collapse(reply)
+                saveTurn(chat, userText, reply.text, modelText = answer)
+            }
+        }
+    }
+
+    // Pass 2: the model reads what the tool returned, and words the answer.
+    private fun followUp(
+        question: ChatItem,
+        reply: ChatItem,
+        history: List<Pair<String, String>>,
+        firstOutput: String,
+        tool: ToolResult,
+    ) {
+        val chat = reply.chat ?: return
+        val userText = question.text
+        val first = ThinkingParser.parse(firstOutput)
+        val call = tool.modelJson.ifEmpty { first.answer.trim() }
+        val thinkingBefore = listOf(first.thinking, "Tool call:\n```json\n$call\n```")
+            .filter { it.isNotBlank() }
+            .joinToString("\n\n")
+
+        reply.thinking = thinkingBefore
+        reply.text = ""
+        reply.meta = "Reading tool output..."
+
+        generate(
+            userText = userText,
+            history = history,
+            followup = ToolFollowup(pass1RawReply = firstOutput, toolOutput = tool.answer),
+            chat = chat,
+            reply = reply,
+            thinkingBefore = thinkingBefore,
+        ) { output, stats, error ->
+            val parsed = ThinkingParser.parse(output)
+            val stopped = stopRequested || stats?.stopped == true
+            reply.thinking = joinThinking(thinkingBefore, parsed.thinking)
+            // The tool has already run. A failed or stopped summary shows its own result,
+            // without Resend, so the same action cannot run twice.
+            val summary = if (stopped || error != null) "" else parsed.answer.trim()
+            reply.text = summary.ifEmpty { tool.answer }
+            reply.meta = error ?: metaLine(stats, stopped)
+            collapse(reply)
+            saveTurn(chat, userText, reply.text, modelText = reply.text)
+            val outcome = when {
+                error != null -> "error"
+                stopped -> "stopped"
+                else -> "ok"
+            }
+            CommandLog.addGguf(app, userText, "tool_followup", outcome, stats)
+        }
+    }
+
+    private fun generate(
+        userText: String,
+        history: List<Pair<String, String>>,
+        followup: ToolFollowup?,
+        chat: Conversation,
+        reply: ChatItem,
+        thinkingBefore: String,
+        onDone: (output: String, stats: ModelStats?, error: String?) -> Unit,
+    ) {
+        running = chat
+        isGenerating = true
+        val live = StringBuilder()
+
+        GgufEngine.generateAsync(
+            context = app,
+            userText = userText,
+            history = history,
+            toolFollowup = followup,
+            onStatus = {
+                status = it
+                reply.meta = it
+            },
+            onToken = { piece ->
+                live.append(piece)
+                val parsed = ThinkingParser.parse(live.toString())
+                reply.thinking = joinThinking(thinkingBefore, parsed.thinking)
+                reply.text = parsed.answer
+            },
+            onComplete = { output, stats, error ->
+                isGenerating = false
+                running = null
+                refreshStatus()
+                onDone(output, stats, error)
+                // The user left and came back while the reply was being written.
+                if (!isGenerating && reply !in items && current !== chat && chat.isSameAs(current)) {
+                    reload()
+                }
+            },
+        )
+    }
+
+    private fun joinThinking(before: String, after: String): String =
+        listOf(before, after).filter { it.isNotBlank() }.joinToString("\n\n")
+
+    private fun collapse(item: ChatItem) {
+        if (!item.userToggled) item.thinkingExpanded = false
+    }
+
+    private fun metaLine(stats: ModelStats?, stopped: Boolean): String =
+        ReplyStatsFormatter.format(stats?.copy(stopped = stopped) ?: ModelStats(stopped = stopped))
+
+    // ---- Saving ----
+
+    private fun saveTurn(chat: Conversation, userText: String, shown: String, modelText: String) {
+        save(chat, "user", userText, ChatStore.SOURCE_MODEL, userText)
+        save(chat, "assistant", shown, ChatStore.SOURCE_MODEL, modelText)
+    }
+
+    private fun save(
+        chat: Conversation,
+        role: String,
+        text: String,
+        source: String = ChatStore.SOURCE_RULES,
+        modelText: String? = null,
+    ) {
+        if (chat.erased) return
+        if (chat.isAssistant) {
+            ChatStore.appendAssistantHistory(app, role, text, source, modelText)
+            return
+        }
+        val id = ChatStore.appendToSession(app, chat.sessionId, role, text, source, modelText)
+        chat.sessionId = id.ifEmpty { null }
+        refreshSessions()
+    }
+
+    private fun isDeleteCommand(text: String): Boolean =
+        text.trimEnd('.', '!', '?')
+            .replace(Regex("""\s+"""), " ")
+            .lowercase(Locale.ROOT) == "delete all the history of this chat"
+
+    private fun deleteCurrentChat() {
+        current.erased = true
+        running?.let { if (it.isSameAs(current)) it.erased = true }
+        items.clear()
+        if (current.isAssistant) {
+            ChatStore.clearAssistantHistory(app)
+            current = Conversation(isAssistant = true, sessionId = null)
+            items.add(ChatItem(isUser = false, text = "Haven Assistant's history has been cleared."))
+        } else {
+            current.sessionId?.let { ChatStore.deleteSession(app, it) }
+            newChat()
+            refreshSessions()
+        }
+    }
+
+    // ---- What is on screen ----
+
+    private fun reload() {
+        val id = current.sessionId
+        if (current.isAssistant) openAssistant() else if (id != null) openSession(id)
+    }
+
+    private fun show(messages: List<Pair<String, String>>) {
+        items.clear()
+        messages.forEach { (role, text) ->
+            if (role == "user") {
+                items.add(ChatItem(isUser = true, text = text))
+            } else {
+                val parsed = ThinkingParser.parse(text)
+                items.add(ChatItem(isUser = false, text = parsed.answer, thinking = parsed.thinking))
+            }
+        }
+    }
+
+    private fun showWelcome() {
+        items.add(ChatItem(isUser = true, text = "What you can do"))
+        items.add(
+            ChatItem(
+                isUser = false,
+                text = "I can control your flashlight, volume, timers, open apps, check " +
+                    "Wi-Fi/Bluetooth/internet status, and read or draft replies for " +
+                    "WhatsApp, Telegram, and Instagram.",
+            ),
+        )
+    }
+
+    private fun resultItem(result: ToolResult, chat: Conversation): ChatItem {
+        val item = ChatItem(isUser = false, text = result.answer, thinking = result.thinking)
+        item.chat = chat
+        item.draft = result.draftReply
+        return item
+    }
+
+    private fun usesModel(): Boolean =
+        GgufEngine.isMainModelGguf(app) && GgufEngine.isNativeAvailable()
+
+    /** Call when the screen comes back, as settings may have changed. */
+    fun refreshStatus() {
+        assistantEnabled = AssistantPrefs(app).isEnabled
+        if (isGenerating || isRecording) return
+        status = when {
+            !assistantEnabled -> "Assistant off • Tap sliders"
+            usesModel() -> "${GgufEngine.getModelShortName(app)} • Ready"
+            else -> "Rules engine • Ready"
+        }
+    }
+
+    // ---- Chat mic ----
+
+    /** Starts or finishes a recording. The screen asks for microphone permission first. */
+    fun toggleMic() {
+        if (isRecording) {
+            finishRecording()
+            return
+        }
+        if (GgufEngine.isGenerating() || SttEngine.isBusy()) return
+
+        // The background mic must let go of the microphone first.
+        BackgroundVoiceListener.setAppForeground(app, true)
+        val started = VoiceRecorder.start(
+            context = app,
+            onError = { notice = it },
+            onLimitReached = { finishRecording() },
+        )
+        if (started) {
+            isRecording = true
+            status = "Listening..."
+        }
+    }
+
+    /** Throws the recording away, for when the screen is left. */
+    fun cancelRecording() {
+        if (!isRecording) return
+        VoiceRecorder.stopAndGetSamples()
+        isRecording = false
+        refreshStatus()
+    }
+
+    private fun finishRecording() {
+        if (!isRecording) return
+        isRecording = false
+        val chat = current
+        val samples = VoiceRecorder.stopAndGetSamples()
+        status = "Transcribing..."
+        SttEngine.transcribeAsync(app, samples) { text, error ->
+            refreshStatus()
+            val heard = text.trim()
+            when {
+                error != null -> notice = error
+                heard.isEmpty() -> notice = "Could not hear speech"
+                else -> {
+                    // Typed words are kept, and nothing is sent into a different chat.
+                    val alone = input.isBlank()
+                    input = if (alone) heard else "${input.trim()} $heard"
+                    if (alone && current === chat && !GgufEngine.isGenerating()) send()
+                }
+            }
+        }
+    }
+}

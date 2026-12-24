@@ -39,7 +39,7 @@
         android:label="Haven Assistant"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <activity
-            android:name=".WelcomeActivity"
+            android:name=".feature.welcome.WelcomeActivity"
             android:exported="true"
             android:theme="@style/Theme.Splash">
             <intent-filter>
@@ -48,30 +48,27 @@
             </intent-filter>
         </activity>
         <activity
-            android:name=".ChatActivity"
+            android:name=".feature.chat.ChatActivity"
             android:exported="false"
             android:theme="@android:style/Theme.Material.NoActionBar"
             android:windowSoftInputMode="adjustResize" />
         <activity
-            android:name=".SettingsActivity"
+            android:name=".feature.settings.SettingsActivity"
             android:exported="false"
             android:theme="@android:style/Theme.Material.NoActionBar"
             android:windowSoftInputMode="adjustResize" />
         <activity
-            android:name=".ModelManagementActivity"
+            android:name=".feature.models.ModelManagementActivity"
             android:exported="false"
             android:theme="@android:style/Theme.Material.NoActionBar"
             android:windowSoftInputMode="adjustResize" />
         <activity
-            android:name=".TasksActivity"
+            android:name=".feature.tasks.TasksActivity"
             android:exported="false"
             android:theme="@android:style/Theme.Material.NoActionBar"
             android:windowSoftInputMode="adjustResize" />
-        <activity
-            android:name=".MainActivity"
-            android:exported="false" />
         <service
-            android:name=".AssistantService"
+            android:name=".service.AssistantService"
             android:exported="false"
             android:foregroundServiceType="specialUse|microphone">
             <property
@@ -79,7 +76,7 @@
                 android:value="Personal on-device assistant that the user switches on" />
         </service>
         <service
-            android:name=".HavenNotificationListener"
+            android:name=".messaging.HavenNotificationListener"
             android:exported="true"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
             <intent-filter>
@@ -87,15 +84,17 @@
             </intent-filter>
         </service>
         <receiver
-            android:name=".BootReceiver"
+            android:name=".service.BootReceiver"
             android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
             </intent-filter>
         </receiver>
         <receiver
-            android:name=".TaskReceiver"
+            android:name=".tasks.receiver.TaskReceiver"
             android:exported="false" />
     </application>
 </manifest>

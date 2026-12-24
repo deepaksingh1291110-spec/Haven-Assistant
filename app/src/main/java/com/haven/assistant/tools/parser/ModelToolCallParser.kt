@@ -1,0 +1,66 @@
+package com.haven.assistant.tools.parser
+
+import com.haven.assistant.ai.llm.ThinkingParser
+import com.haven.assistant.tools.model.Command
+import org.json.JSONException
+import org.json.JSONObject
+import org.json.JSONTokener
+
+/** Reads the JSON action a model writes when it wants to use a tool. */
+object ModelToolCallParser {
+
+    private val knownActions = setOf(
+        "flashlight", "get_status", "open_panel", "battery_storage",
+        "set_volume", "set_timer", "open_app", "get_messages",
+        "reply_message", "add_task", "list_tasks",
+        "media_control", "set_brightness", "set_dnd", "set_rotation",
+        "get_clipboard", "copy_clipboard", "open_camera", "open_recorder",
+        "set_alarm", "open_maps", "web_search", "get_location",
+        "search_contacts", "get_call_log", "get_sms", "send_sms",
+        "get_calendar", "add_calendar_event",
+    )
+
+    /** Wrappers that some models put around the JSON. */
+    private val openingWrapper = Regex("""^\s*(?:```(?:json)?|<tool_call>)\s*""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Returns null for normal chat text. The reply must begin with the JSON, so an example
+     * shown in the middle of an explanation is never run.
+     */
+    fun parse(rawReply: String): Command? {
+        val text = ThinkingParser.strip(rawReply).replaceFirst(openingWrapper, "").trim()
+        if (!text.startsWith("{")) return null
+
+        // Reads the first complete object and ignores anything after it.
+        val json = try {
+            JSONTokener(text).nextValue() as? JSONObject
+        } catch (_: JSONException) {
+            null
+        } ?: return null
+
+        val action = json.optString("action", "").trim().lowercase()
+        if (action !in knownActions) return null
+
+        return Command(
+            action = action,
+            target = json.optString("target", "").trim(),
+            params = readParams(json.optJSONObject("params")),
+            layer = "gguf",
+        )
+    }
+
+    private fun readParams(json: JSONObject?): Map<String, String> {
+        if (json == null) return emptyMap()
+        val params = mutableMapOf<String, String>()
+        for (key in json.keys()) {
+            val value = json.opt(key)
+            if (value == null || value == JSONObject.NULL) continue
+            params[key] = asText(value)
+        }
+        return params
+    }
+
+    /** Writes 50.0 as "50", so number readers accept it. */
+    private fun asText(value: Any): String =
+        if (value is Double && value % 1.0 == 0.0) value.toLong().toString() else value.toString()
+}

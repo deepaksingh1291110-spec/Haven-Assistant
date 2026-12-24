@@ -6,10 +6,26 @@
 namespace {
 std::mutex g_whisper_mutex;
 whisper_context *g_whisper_ctx = nullptr;
+
+// NewStringUTF can crash on some characters, so let Java decode real UTF-8.
+jstring to_jstring_utf8(JNIEnv *env, const std::string &text) {
+    const jsize length = static_cast<jsize>(text.size());
+    jbyteArray bytes = env->NewByteArray(length);
+    if (bytes == nullptr) return nullptr;
+    env->SetByteArrayRegion(bytes, 0, length, reinterpret_cast<const jbyte *>(text.data()));
+    jclass str_cls = env->FindClass("java/lang/String");
+    jmethodID ctor = env->GetMethodID(str_cls, "<init>", "([BLjava/lang/String;)V");
+    jstring utf8 = env->NewStringUTF("UTF-8");
+    jstring result = static_cast<jstring>(env->NewObject(str_cls, ctor, bytes, utf8));
+    env->DeleteLocalRef(bytes);
+    env->DeleteLocalRef(utf8);
+    env->DeleteLocalRef(str_cls);
+    return result;
+}
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_haven_assistant_SttEngine_nativeInit(
+Java_com_haven_assistant_ai_stt_SttNative_nativeInit(
     JNIEnv *env,
     jobject /* thiz */,
     jstring model_path_j
@@ -31,7 +47,7 @@ Java_com_haven_assistant_SttEngine_nativeInit(
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_haven_assistant_SttEngine_nativeFree(
+Java_com_haven_assistant_ai_stt_SttNative_nativeFree(
     JNIEnv * /* env */,
     jobject /* thiz */
 ) {
@@ -43,7 +59,7 @@ Java_com_haven_assistant_SttEngine_nativeFree(
 }
 
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_haven_assistant_SttEngine_nativeTranscribe(
+Java_com_haven_assistant_ai_stt_SttNative_nativeTranscribe(
     JNIEnv *env,
     jobject /* thiz */,
     jfloatArray samples_j,
@@ -98,7 +114,7 @@ Java_com_haven_assistant_SttEngine_nativeTranscribe(
         }
     }
 
-    return env->NewStringUTF(out.c_str());
+    return to_jstring_utf8(env, out);
 }
 
 // Android CPU-only build stubs for optional Apple Neural Engine (ANEForge) symbols
