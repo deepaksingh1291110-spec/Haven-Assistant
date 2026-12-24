@@ -19,6 +19,8 @@ import com.haven.assistant.tools.model.DraftReply
 import com.haven.assistant.tools.model.ToolResult
 import com.haven.assistant.voice.BackgroundVoiceListener
 import com.haven.assistant.voice.VoiceRecorder
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 /** One bubble on screen. The screen redraws when a property changes. */
@@ -197,6 +199,8 @@ class ChatController(context: Context) {
     // Pass 1: the model answers, or asks for a tool with JSON.
     private fun replyWithModel(question: ChatItem, chat: Conversation) {
         val userText = question.text
+        // Saved with the turn, so later prompts repeat it exactly. It is never shown.
+        val timedText = withTime(userText)
         val history = ChatStore.getModelHistory(app, chat.isAssistant, chat.sessionId)
         val reply = ChatItem(isUser = false)
         reply.chat = chat
@@ -207,7 +211,7 @@ class ChatController(context: Context) {
         stopRequested = false
 
         generate(
-            userText = userText,
+            userText = timedText,
             history = history,
             followup = null,
             chat = chat,
@@ -234,7 +238,7 @@ class ChatController(context: Context) {
             CommandLog.addGguf(app, userText, action, if (stopped) "stopped" else "ok", stats)
 
             if (tool != null && !tool.skipModelFollowup) {
-                followUp(question, reply, history, output, tool)
+                followUp(question, timedText, reply, history, output, tool)
                 return@generate
             }
 
@@ -246,7 +250,7 @@ class ChatController(context: Context) {
                 reply.canRetry = true
             } else if (reply.text.isNotEmpty()) {
                 collapse(reply)
-                saveTurn(chat, userText, reply.text, modelText = answer)
+                saveTurn(chat, userText, timedText, reply.text, modelText = answer)
             }
         }
     }
@@ -254,6 +258,7 @@ class ChatController(context: Context) {
     // Pass 2: the model reads what the tool returned, and words the answer.
     private fun followUp(
         question: ChatItem,
+        timedText: String,
         reply: ChatItem,
         history: List<Pair<String, String>>,
         firstOutput: String,
@@ -272,7 +277,7 @@ class ChatController(context: Context) {
         reply.meta = "Reading tool output..."
 
         generate(
-            userText = userText,
+            userText = timedText,
             history = history,
             followup = ToolFollowup(pass1RawReply = firstOutput, toolOutput = tool.answer),
             chat = chat,
@@ -288,7 +293,7 @@ class ChatController(context: Context) {
             reply.text = summary.ifEmpty { tool.answer }
             reply.meta = error ?: metaLine(stats, stopped)
             collapse(reply)
-            saveTurn(chat, userText, reply.text, modelText = reply.text)
+            saveTurn(chat, userText, timedText, reply.text, modelText = reply.text)
             val outcome = when {
                 error != null -> "error"
                 stopped -> "stopped"
@@ -339,6 +344,12 @@ class ChatController(context: Context) {
         )
     }
 
+    private fun withTime(text: String): String {
+        // English, so the model reads it the same way on every phone language.
+        val now = SimpleDateFormat("EEE, d MMM yyyy, h:mm a", Locale.US).format(Date())
+        return "[Current time: $now]\n$text"
+    }
+
     private fun joinThinking(before: String, after: String): String =
         listOf(before, after).filter { it.isNotBlank() }.joinToString("\n\n")
 
@@ -351,8 +362,14 @@ class ChatController(context: Context) {
 
     // ---- Saving ----
 
-    private fun saveTurn(chat: Conversation, userText: String, shown: String, modelText: String) {
-        save(chat, "user", userText, ChatStore.SOURCE_MODEL, userText)
+    private fun saveTurn(
+        chat: Conversation,
+        userText: String,
+        timedText: String,
+        shown: String,
+        modelText: String,
+    ) {
+        save(chat, "user", userText, ChatStore.SOURCE_MODEL, timedText)
         save(chat, "assistant", shown, ChatStore.SOURCE_MODEL, modelText)
     }
 
