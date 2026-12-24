@@ -60,7 +60,7 @@ fun GreenShimmerText(
 
 private class ShimmerPainter(
     private val label: String,
-    textPixels: Float,
+    private val textPixels: Float,
     dp: Float,
 ) {
     private fun textPaint() = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG).apply {
