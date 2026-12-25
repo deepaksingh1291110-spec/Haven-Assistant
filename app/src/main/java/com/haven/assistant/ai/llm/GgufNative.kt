@@ -42,6 +42,8 @@ object GgufNative {
         seed: Long,
         nThreads: Int,
         pinBig: Boolean,
+        kvCacheFile: String,
+        kvCachePrefix: String,
         callback: TokenCallback,
     ): Boolean
 }

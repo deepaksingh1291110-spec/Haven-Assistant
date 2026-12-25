@@ -9,6 +9,7 @@ import com.haven.assistant.core.config.AppSettings
 import com.haven.assistant.core.logging.ModelStats
 import org.json.JSONObject
 import java.io.File
+import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -130,6 +131,12 @@ object GgufEngine {
             reasoningThinking = settings.reasoningThinking,
             toolFollowup = toolFollowup,
         )
+        // The part of the prompt that ends with the system prompt is what gets saved to disk.
+        val system = (systemPromptOverride ?: settings.systemPrompt).trim()
+        val start = if (system.isEmpty()) -1 else prompt.text.indexOf(system)
+        val kvPrefix = if (start < 0) "" else prompt.text.substring(0, start + system.length)
+        val kvFile = if (kvPrefix.isEmpty()) "" else kvCacheFile(context, settings, kvPrefix)
+
         val userStops = settings.stopSequence.split(",", "\n")
             .map { it.trim() }
             .filter { it.isNotEmpty() }
@@ -193,6 +200,8 @@ object GgufEngine {
             sampling.seed,
             settings.threads,
             settings.threads <= 4,
+            kvFile,
+            kvPrefix,
             callback,
         )
         if (reply.length > sent) token(reply.substring(sent))
@@ -202,6 +211,24 @@ object GgufEngine {
             stats = readStats(modelName),
             error = if (ok) null else "Generation failed",
         )
+    }
+
+    /** A new name whenever the model, its file, the context size or the prompt changes. */
+    private fun kvCacheFile(context: Context, settings: AppSettings, prefix: String): String {
+        val model = loadedFile ?: return ""
+        val key = "${model.name}|${model.length()}|${model.lastModified()}|" +
+            "${settings.contextTokens}|$prefix"
+        val hash = MessageDigest.getInstance("SHA-256").digest(key.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        val folder = File(context.cacheDir, "kv").apply { mkdirs() }
+        val file = File(folder, "$hash.bin")
+        // Keep only a few, so old prompts do not fill the phone.
+        folder.listFiles().orEmpty()
+            .filter { it != file }
+            .sortedByDescending { it.lastModified() }
+            .drop(3)
+            .forEach { it.delete() }
+        return file.absolutePath
     }
 
     /** Returns an error message, or null when the model is ready. */
