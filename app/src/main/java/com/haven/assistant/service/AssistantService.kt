@@ -39,6 +39,16 @@ class AssistantService : Service() {
             return START_NOT_STICKY
         }
 
+        // The notification was swiped away, so put it back.
+        if (intent?.action == ACTION_SHOW_AGAIN) {
+            if (running && AssistantPrefs(this).isEnabled) {
+                getSystemService(NotificationManager::class.java).notify(ID, notification(micShown))
+                return START_STICKY
+            }
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         val wantsMic = AppSettings(this).globalMicEnabled && PermissionUtils.hasMicrophone(this)
         // Android can refuse the microphone to a service started in the background.
         var micReady = wantsMic && enterForeground(withMic = true)
@@ -53,6 +63,7 @@ class AssistantService : Service() {
             return START_NOT_STICKY
         }
 
+        micShown = micReady
         TriggerMonitor.start(this)
         if (micReady) {
             BackgroundVoiceListener.start(this)
@@ -118,15 +129,25 @@ class AssistantService : Service() {
             PendingIntent.FLAG_IMMUTABLE,
         )
 
+        val swiped = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, AssistantService::class.java).setAction(ACTION_SHOW_AGAIN),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+
         val title = if (micActive) "Haven Assistant (Jarvis Mic on)" else "Haven Assistant is on"
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle(title)
             .setContentIntent(open)
             .setOngoing(true)
+            .setDeleteIntent(swiped)
             .addAction(Notification.Action.Builder(null, "Stop", stop).build())
             .build()
     }
+
+    private var micShown = false
 
     // Voice commands arrive while the app is off screen, where Android may block screens silently.
     private fun handleVoiceCommand(context: Context, text: String): CommandReply {
@@ -144,6 +165,7 @@ class AssistantService : Service() {
         private const val TAG = "Haven"
         private const val CHANNEL = "assistant"
         private const val ID = 1
+        private const val ACTION_SHOW_AGAIN = "com.haven.assistant.SHOW_NOTIFICATION_AGAIN"
         private const val SETTINGS_SCREEN = "com.haven.assistant.feature.settings.SettingsActivity"
 
         private val SCREEN_ACTIONS = setOf(

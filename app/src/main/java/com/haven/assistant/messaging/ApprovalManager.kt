@@ -114,6 +114,11 @@ object ApprovalManager {
         finish(context.applicationContext, draft, false, "You rejected it.")
     }
 
+    fun showAgain(context: Context, id: String) {
+        val draft = drafts[id] ?: return
+        ApprovalNotification.show(context.applicationContext, draft, quiet = true)
+    }
+
     /** The user replied by hand. */
     fun cancel(context: Context, appKey: String, sender: String) {
         val draft = drafts[idOf(appKey, sender)] ?: return

@@ -15,10 +15,11 @@ object ApprovalNotification {
     private const val CHANNEL = "haven_reply_approval"
     const val ACTION_SEND = "com.haven.assistant.APPROVE_REPLY"
     const val ACTION_REJECT = "com.haven.assistant.REJECT_REPLY"
+    const val ACTION_SWIPED = "com.haven.assistant.APPROVAL_SWIPED"
     const val EXTRA_ID = "draft_id"
 
     /** False if the user would not see it. */
-    fun show(context: Context, draft: ApprovalManager.Draft): Boolean {
+    fun show(context: Context, draft: ApprovalManager.Draft, quiet: Boolean = false): Boolean {
         if (!PermissionUtils.canPostNotifications(context)) return false
         val manager = context.getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
@@ -28,19 +29,21 @@ object ApprovalNotification {
             return false
         }
 
-        fun button(label: String, action: String): Notification.Action {
+        fun broadcast(action: String): PendingIntent {
             val intent = Intent(context, ApprovalReceiver::class.java)
                 .setAction(action)
                 .putExtra(EXTRA_ID, draft.id)
-            val pending = PendingIntent.getBroadcast(
+            return PendingIntent.getBroadcast(
                 context, draft.id.hashCode(), intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            return Notification.Action.Builder(null, label, pending).build()
         }
 
+        fun button(label: String, action: String) =
+            Notification.Action.Builder(null, label, broadcast(action)).build()
+
         val body = "They said: ${draft.incoming}\n\nReply: ${draft.reply}"
-        val notification = Notification.Builder(context, CHANNEL)
+        val builder = Notification.Builder(context, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_dialog_email)
             .setContentTitle("Reply to ${draft.sender}? (${draft.appLabel})")
             .setContentText(draft.reply)
@@ -49,8 +52,10 @@ object ApprovalNotification {
             .setOngoing(true)
             .addAction(button("Send", ACTION_SEND))
             .addAction(button("Reject", ACTION_REJECT))
-            .build()
-        manager.notify(draft.id, 0, notification)
+            .setDeleteIntent(broadcast(ACTION_SWIPED))
+        // A notification put back after a swipe should not ring again.
+        if (quiet) builder.setGroup(CHANNEL).setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
+        manager.notify(draft.id, 0, builder.build())
         return true
     }
 
@@ -65,6 +70,7 @@ class ApprovalReceiver : BroadcastReceiver() {
         when (intent.action) {
             ApprovalNotification.ACTION_SEND -> ApprovalManager.approve(context, id)
             ApprovalNotification.ACTION_REJECT -> ApprovalManager.reject(context, id)
+            ApprovalNotification.ACTION_SWIPED -> ApprovalManager.showAgain(context, id)
         }
     }
 }
