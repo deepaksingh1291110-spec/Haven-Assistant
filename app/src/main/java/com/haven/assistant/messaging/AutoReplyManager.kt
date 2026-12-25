@@ -190,7 +190,7 @@ object AutoReplyManager {
         // A stopped reply is only half written, so it is never sent.
         val rejected = when {
             stats?.stopped == true -> "stopped"
-            reply.isEmpty() || reply.startsWith("{") -> "empty_or_json"
+            reply.isEmpty() || reply.startsWith("{") || "<ifm|tool" in reply -> "empty_or_json"
             !isEnabled(context) -> "switched_off"
             else -> null
         }

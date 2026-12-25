@@ -29,6 +29,7 @@ object ModelToolCallParser {
      */
     fun parse(rawReply: String): Command? {
         val text = ThinkingParser.strip(rawReply).replaceFirst(openingWrapper, "").trim()
+        if (text.startsWith("<ifm|tool_call")) return parseNative(text)
         if (!text.startsWith("{")) return null
 
         // Reads the first complete object and ignores anything after it.
@@ -45,6 +46,30 @@ object ModelToolCallParser {
             action = action,
             target = json.optString("target", "").trim(),
             params = readParams(json.optJSONObject("params")),
+            layer = "gguf",
+        )
+    }
+
+    private val nativeCall = Regex(
+        """<ifm\|tool_call>\s*(\w+)(.*?)</ifm\|tool_call>""",
+        RegexOption.DOT_MATCHES_ALL,
+    )
+    private val nativeArgument = Regex(
+        """<ifm\|arg_key>(.*?)</ifm\|arg_key>\s*<ifm\|arg_value>(.*?)</ifm\|arg_value>""",
+        RegexOption.DOT_MATCHES_ALL,
+    )
+
+    /** K2 Horizon's own format. Only the first call is run. */
+    private fun parseNative(text: String): Command? {
+        val call = nativeCall.find(text) ?: return null
+        val action = call.groupValues[1].lowercase()
+        if (action !in knownActions) return null
+        val arguments = nativeArgument.findAll(call.groupValues[2])
+            .associate { it.groupValues[1].trim() to it.groupValues[2].trim() }
+        return Command(
+            action = action,
+            target = arguments["target"].orEmpty(),
+            params = arguments - "target",
             layer = "gguf",
         )
     }
