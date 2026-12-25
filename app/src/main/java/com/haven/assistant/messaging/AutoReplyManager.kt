@@ -61,6 +61,7 @@ object AutoReplyManager {
     fun onIncomingMessage(context: Context, message: CapturedMessage) {
         val app = context.applicationContext
         if (!isEnabled(app)) return
+        if (AutoReplyFilter.isShare(message.text, message.sender)) return
         val fixed = AutoReplyFilter.fixedReply(message.text)
         if (fixed != null) {
             sendFixed(app, message, fixed)

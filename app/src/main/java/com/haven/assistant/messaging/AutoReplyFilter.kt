@@ -84,6 +84,21 @@ object AutoReplyFilter {
         Fixed.STICKER to Regex("""^(sticker|gif)(\s*[(:•].*)?$"""),
     )
 
+    private val sharedNotice = Regex(
+        """^(sent|shared) (you )?(a |an )?(reel|post|story|clip|attachment)( (by|from) .{1,80})?[.!]?$""",
+    )
+    private val sharedLink = Regex(
+        """^https?://(www\.)?(instagram\.com/(reels?|p|stories|share)/|youtube\.com/shorts/)\S*$""",
+    )
+
+    /** A forwarded reel or post. These get no reply at all. */
+    fun isShare(text: String, sender: String): Boolean {
+        val message = text.trim().lowercase(Locale.ROOT)
+        // Some apps put the sender's name in front of the notice.
+        val notice = message.removePrefix(sender.trim().lowercase(Locale.ROOT)).trimStart(' ', ':')
+        return sharedNotice.matches(notice) || sharedLink.matches(message)
+    }
+
     fun fixedReply(text: String): Fixed? {
         val message = text.trim()
         val lower = message.lowercase(Locale.ROOT)
