@@ -57,6 +57,41 @@ object AutoReplyFilter {
         }
     }
 
+    /** A ready-made answer for things the model cannot see or hear. */
+    enum class Fixed(val reply: String) {
+        PICTURE("Thanks for sharing! I'll check it soon."),
+        FILE("Got the file, I'll look at it later."),
+        VOICE("I can't listen right now, I'll reply soon."),
+        STICKER("😄👍"),
+        MISSED_CALL("Sorry I missed your call. I'll call back soon."),
+    }
+
+    private val missedCall = Regex(
+        """^[^\p{L}\p{N}]*(\d+ )?missed (voice |video )?calls?(\s*\(\d+\))?[.!]?$""",
+    )
+
+    private val fixedKinds = listOf(
+        Fixed.PICTURE to listOf("📷", "📸", "🎥", "📹"),
+        Fixed.FILE to listOf("📄", "📎", "📁"),
+        Fixed.VOICE to listOf("🎤", "🎙", "🎵"),
+        Fixed.STICKER to listOf("💟"),
+    )
+
+    private val fixedLabels = listOf(
+        Fixed.PICTURE to Regex("""^(\d+ )?(photos?|images?|videos?)(\s*[(:•].*)?$"""),
+        Fixed.FILE to Regex("""^(\d+ )?(documents?|files?)(\s*[(:•].*)?$"""),
+        Fixed.VOICE to Regex("""^(audio|voice message|voice note)(\s*[(:•].*)?$"""),
+        Fixed.STICKER to Regex("""^(sticker|gif)(\s*[(:•].*)?$"""),
+    )
+
+    fun fixedReply(text: String): Fixed? {
+        val message = text.trim()
+        val lower = message.lowercase(Locale.ROOT)
+        if (missedCall.matches(lower)) return Fixed.MISSED_CALL
+        return fixedKinds.firstOrNull { (_, emoji) -> emoji.any { message.startsWith(it) } }?.first
+            ?: fixedLabels.firstOrNull { (_, label) -> label.matches(lower) }?.first
+    }
+
     private fun isMedia(message: String, lower: String): Boolean =
         mediaEmoji.any { message.startsWith(it) } ||
             mediaLabel.matches(lower) ||
@@ -64,7 +99,7 @@ object AutoReplyFilter {
             fileName.containsMatchIn(lower)
 
     /** An empty list allows everyone. An entry must match whole words of the name. */
-    private fun isAllowed(sender: String, whitelist: String): Boolean {
+    fun isAllowed(sender: String, whitelist: String): Boolean {
         val entries = whitelist.split(',', '\n')
             .map { it.trim().lowercase(Locale.ROOT) }
             .filter { it.isNotEmpty() }

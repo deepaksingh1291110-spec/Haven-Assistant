@@ -18,6 +18,7 @@ import com.haven.assistant.core.logging.ModelStats
 object AutoReplyManager {
 
     private const val DEBOUNCE_MS = 6_000L
+    private const val FIXED_GAP_MS = 10 * 60 * 1000L
     private const val BUSY_RETRY_MS = 5_000L
     private const val MAX_BUSY_RETRIES = 24
     private const val MAX_BURST = 5
@@ -28,7 +29,7 @@ object AutoReplyManager {
     private const val SYSTEM_PROMPT =
         "You are texting on WhatsApp or another chat app for the phone's owner.\n" +
             "- Reply only to the newest message.\n" +
-            "- Write 1 or 2 short, casual sentences, like a friend texting.\n" +
+            "- Write 1,2,3,4 or 5 short, casual sentences, like a friend texting.\n" +
             "- A greeting gets only a greeting back.\n" +
             "- Use earlier messages only if the newest one clearly continues them.\n" +
             "- Use the sender's language: English, Hindi or Hinglish.\n" +
@@ -52,13 +53,20 @@ object AutoReplyManager {
 
     private val handler = Handler(Looper.getMainLooper())
     private val pending = mutableMapOf<String, Batch>()
+    private val lastFixed = mutableMapOf<String, Long>()
 
     fun isEnabled(context: Context): Boolean =
         AssistantPrefs(context).isEnabled && AppSettings(context).autoReplyEnabled
 
     fun onIncomingMessage(context: Context, message: CapturedMessage) {
         val app = context.applicationContext
-        if (!isEnabled(app) || message.replyAction == null) return
+        if (!isEnabled(app)) return
+        val fixed = AutoReplyFilter.fixedReply(message.text)
+        if (fixed != null) {
+            sendFixed(app, message, fixed)
+            return
+        }
+        if (message.replyAction == null) return
         if (!GgufEngine.isMainModelGguf(app) || !GgufEngine.isNativeAvailable()) return
         if (!passes(app, message, message.text)) return
 
@@ -78,6 +86,40 @@ object AutoReplyManager {
         pending[chat] = batch
         AutoReplyNotifier.stayAwake(app, chat, DEBOUNCE_WAKE_MS)
         handler.postDelayed(batch.task, DEBOUNCE_MS)
+    }
+
+    // No model needed, so these are instant.
+    private fun sendFixed(context: Context, message: CapturedMessage, fixed: AutoReplyFilter.Fixed) {
+        val sender = message.sender
+        val who = "$sender (${message.appLabel})"
+        if (!AutoReplyFilter.isAllowed(sender, AppSettings(context).autoReplyWhitelist)) return
+        // Codes and bank details in a caption are still never answered.
+        val skip = AutoReplyFilter.check(message.text, sender, "")
+        if (skip != null && skip != AutoReplyFilter.Skip.MEDIA_OR_FILE) return
+
+        // Ten photos in a row should get one answer, not ten.
+        val key = "${message.appKey}|${sender.lowercase()}|${fixed.name}"
+        val now = System.currentTimeMillis()
+        if (now - (lastFixed[key] ?: 0L) < FIXED_GAP_MS) return
+
+        if (message.replyAction == null) {
+            if (fixed == AutoReplyFilter.Fixed.MISSED_CALL) {
+                lastFixed[key] = now
+                AutoReplyNotifier.show(context, "Missed call", "Call back $who", false)
+            }
+            return
+        }
+        val target = NotificationReplyClient.findReplyTarget(sender, message.appLabel)
+        if (!target?.sender.equals(sender, ignoreCase = true)) return
+        // sendReply also applies the reply limit.
+        val (sent, note) = NotificationReplyClient.sendReply(
+            sender, message.appLabel, fixed.reply + AppConstants.AI_LABEL,
+        )
+        if (sent) lastFixed[key] = now
+        val result = if (sent) "Sent to $who: ${fixed.reply}" else "Not sent to $who: $note"
+        AutoReplyNotifier.show(context, "Auto-reply", result, false)
+        log(context, sender, "fixed_${fixed.name.lowercase()}", if (sent) "sent" else "failed: $note")
+        onExchange?.invoke(context, "[${message.appLabel}] $sender:\n${message.text}", result)
     }
 
     // Also used for a whole burst, and again after settings may have changed.
