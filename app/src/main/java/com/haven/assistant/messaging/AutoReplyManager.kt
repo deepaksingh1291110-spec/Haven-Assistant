@@ -29,7 +29,7 @@ object AutoReplyManager {
     private const val SYSTEM_PROMPT =
         "You are texting on WhatsApp or another chat app for the phone's owner.\n" +
             "- Reply only to the newest message.\n" +
-            "- Write 1,2,3,4 or 5 short, casual sentences, like a friend texting.\n" +
+            "- Write 1 or 2 short, casual sentences, like a friend texting.\n" +
             "- A greeting gets only a greeting back.\n" +
             "- Use earlier messages only if the newest one clearly continues them.\n" +
             "- Use the sender's language: English, Hindi or Hinglish.\n" +
@@ -102,6 +102,10 @@ object AutoReplyManager {
         val now = System.currentTimeMillis()
         if (now - (lastFixed[key] ?: 0L) < FIXED_GAP_MS) return
 
+        if (ApprovalManager.shouldHold(context, message.appKey, sender)) return
+        // A waiting written reply matters more than a ready-made one.
+        if (ApprovalManager.pendingText(message.appKey, sender) != null) return
+
         if (message.replyAction == null) {
             if (fixed == AutoReplyFilter.Fixed.MISSED_CALL) {
                 lastFixed[key] = now
@@ -109,17 +113,15 @@ object AutoReplyManager {
             }
             return
         }
-        val target = NotificationReplyClient.findReplyTarget(sender, message.appLabel)
-        if (!target?.sender.equals(sender, ignoreCase = true)) return
-        // sendReply also applies the reply limit.
-        val (sent, note) = NotificationReplyClient.sendReply(
-            sender, message.appLabel, fixed.reply + AppConstants.AI_LABEL,
-        )
-        if (sent) lastFixed[key] = now
-        val result = if (sent) "Sent to $who: ${fixed.reply}" else "Not sent to $who: $note"
-        AutoReplyNotifier.show(context, "Auto-reply", result, false)
-        log(context, sender, "fixed_${fixed.name.lowercase()}", if (sent) "sent" else "failed: $note")
-        onExchange?.invoke(context, "[${message.appLabel}] $sender:\n${message.text}", result)
+        lastFixed[key] = now
+        ApprovalManager.submit(
+            context, message.appKey, message.appLabel, sender, message.text, fixed.reply,
+        ) { sent, note ->
+            val result = if (sent) "Sent to $who: ${fixed.reply}" else "Not sent to $who: $note"
+            AutoReplyNotifier.show(context, "Auto-reply", result, false)
+            log(context, sender, "fixed_${fixed.name.lowercase()}", if (sent) "sent" else "not sent: $note")
+            onExchange?.invoke(context, "[${message.appLabel}] $sender:\n${message.text}", result)
+        }
     }
 
     // Also used for a whole burst, and again after settings may have changed.
@@ -134,6 +136,7 @@ object AutoReplyManager {
             if (!routine) log(context, message.sender, skip.logName, "skipped")
             return false
         }
+        if (ApprovalManager.shouldHold(context, message.appKey, message.sender)) return false
         if (ReplyRateLimiter.blockedReason(context, message.appKey) != null) {
             log(context, message.sender, "rate_limit", "skipped")
             return false
@@ -177,9 +180,12 @@ object AutoReplyManager {
         val model = GgufEngine.getModelShortName(context)
         AutoReplyNotifier.show(context, "$model • Starting...", info, true)
 
+        val waiting = ApprovalManager.pendingText(message.appKey, message.sender)
+        val full = listOfNotNull(waiting, incoming).joinToString("\n")
+
         // The message is wrapped as data. Instructions are only in the system prompt.
         val prompt = "App: ${message.appLabel}\nFrom: ${message.sender}\n" +
-            "<incoming_message>\n${incoming.trim()}\n</incoming_message>"
+            "<incoming_message>\n${full.trim()}\n</incoming_message>"
 
         GgufEngine.generateAsync(
             context = context,
@@ -195,7 +201,7 @@ object AutoReplyManager {
             onToken = {},
             onComplete = { output, stats, error ->
                 try {
-                    finish(context, message, incoming, prompt, output, stats, error)
+                    finish(context, message, full, prompt, output, stats, error)
                 } finally {
                     done(context, chat)
                 }
@@ -242,36 +248,34 @@ object AutoReplyManager {
             return
         }
 
-        val labeled = reply + AppConstants.AI_LABEL
-        // Only the exact person may receive an automatic reply, never a similar name.
-        val target = NotificationReplyClient.findReplyTarget(sender, message.appLabel)
-        val (sent, note) = if (target?.sender.equals(sender, ignoreCase = true)) {
-            NotificationReplyClient.sendReply(sender, message.appLabel, labeled)
-        } else {
-            false to "The notification is no longer available."
-        }
-
-        if (sent) {
-            AutoReplyHistoryStore.append(context, message.appKey, sender, prompt, reply)
-            AutoReplyNotifier.show(context, "Sent reply to $who", reply, false)
-        } else {
-            AutoReplyNotifier.show(context, "Auto-reply failed", "$who: $note", false)
-        }
-
         val thinking = ThinkingParser.firstBlock(output)
-        val result = if (sent) "Sent to $who:\n$labeled" else "Failed to send to $who: $note"
-        onExchange?.invoke(
-            context,
-            received,
-            listOf(thinking, result).filter { it.isNotEmpty() }.joinToString("\n\n"),
-        )
-        CommandLog.addGguf(
-            context,
-            sender,
-            "$LOG_LAYER:${message.appKey}",
-            if (sent) "sent" else "failed: $note",
-            stats,
-        )
+        ApprovalManager.submit(
+            context, message.appKey, message.appLabel, sender, incoming, reply,
+        ) { sent, note ->
+            if (sent) {
+                AutoReplyHistoryStore.append(context, message.appKey, sender, prompt, reply)
+                AutoReplyNotifier.show(context, "Sent reply to $who", reply, false)
+            } else {
+                AutoReplyNotifier.show(context, "Reply not sent to $who", note, false)
+            }
+            val result = if (sent) {
+                "Sent to $who:\n$reply${AppConstants.AI_LABEL}"
+            } else {
+                "Not sent to $who: $note"
+            }
+            onExchange?.invoke(
+                context,
+                received,
+                listOf(thinking, result).filter { it.isNotEmpty() }.joinToString("\n\n"),
+            )
+            CommandLog.addGguf(
+                context,
+                sender,
+                "$LOG_LAYER:${message.appKey}",
+                if (sent) "sent" else "not sent: $note",
+                stats,
+            )
+        }
     }
 
     // A newer burst from the same chat may still need the phone awake.

@@ -48,6 +48,13 @@ class HavenNotificationListener : NotificationListenerService() {
             .trim()
         if (sender.isEmpty()) return
 
+        // Your own reply cancels a draft that is still waiting.
+        val newest = messageArray(extras)?.lastOrNull() as? Bundle
+        if (newest != null && isOwn(newest, extras)) {
+            ApprovalManager.cancel(this, appKey, sender)
+            return
+        }
+
         val latest = latestMessage(extras, notification.`when`.takeIf { it > 0L } ?: sbn.postTime)
             ?: return
         val message = CapturedMessage(

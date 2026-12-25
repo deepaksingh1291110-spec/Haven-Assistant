@@ -32,6 +32,9 @@
     <!-- Stage 4: voice-to-text microphone input -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
+
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
@@ -95,6 +98,10 @@
         </receiver>
         <receiver
             android:name=".tasks.receiver.TaskReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".messaging.ApprovalReceiver"
             android:exported="false" />
     </application>
 </manifest>
