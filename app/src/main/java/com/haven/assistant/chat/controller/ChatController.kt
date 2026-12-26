@@ -19,6 +19,7 @@ import com.haven.assistant.core.permissions.PermissionUtils
 import com.haven.assistant.tools.ToolEngine
 import com.haven.assistant.tools.model.DraftReply
 import com.haven.assistant.tools.model.ToolResult
+import com.haven.assistant.tools.parser.ModelToolCallParser
 import com.haven.assistant.voice.BackgroundVoiceListener
 import com.haven.assistant.voice.SystemStt
 import com.haven.assistant.voice.SystemTts
@@ -316,7 +317,7 @@ class ChatController(context: Context) {
             reply.thinking = joinThinking(thinkingBefore, parsed.thinking)
             // The tool has already run. A failed or stopped summary shows its own result,
             // without Resend, so the same action cannot run twice.
-            val summary = if (stopped || error != null) "" else parsed.answer.trim()
+            val summary = if (stopped || error != null) "" else withoutToolCall(parsed.answer)
             reply.text = summary.ifEmpty { tool.answer }
             reply.meta = error ?: metaLine(stats, stopped)
             collapse(reply)
@@ -329,6 +330,12 @@ class ChatController(context: Context) {
             }
             CommandLog.addGguf(app, userText, "tool_followup", outcome, stats)
         }
+    }
+
+    /** After a tool has run, another call is not run and must not be shown as the answer. */
+    private fun withoutToolCall(answer: String): String {
+        val text = answer.substringBefore("<ifm|tool_call").trim()
+        return if (ModelToolCallParser.parse(text) != null) "" else text
     }
 
     private fun generate(
