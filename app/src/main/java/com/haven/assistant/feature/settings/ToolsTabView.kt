@@ -114,6 +114,20 @@ private fun SwitchesCard(state: SettingsState) {
                 fontSize = 12.5.sp,
             )
             HavenDivider()
+            SwitchRow(
+                title = "Android voice typing",
+                description = "Use the phone's voice to text for the mic. Off uses Whisper.",
+                checked = state.useSystemStt,
+                onCheckedChange = state::setSystemStt,
+            )
+            HavenDivider()
+            SwitchRow(
+                title = "Read replies aloud",
+                description = "Use the phone's text to voice for assistant replies.",
+                checked = state.speakReplies,
+                onCheckedChange = state::setReadAloud,
+            )
+            HavenDivider()
             Text("Reminder vibration", color = HavenColors.Title, fontSize = 15.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 vibrationChoices.forEach { (label, seconds) ->

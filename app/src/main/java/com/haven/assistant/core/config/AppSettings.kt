@@ -37,6 +37,10 @@ class AppSettings(context: Context) {
     var sttLanguage by string("stt_language", "en")
     var globalMicEnabled by boolean("global_mic_enabled", false)
 
+    // Android's built-in speech. When off, the chat mic uses Whisper and replies stay silent.
+    var useSystemStt by boolean("use_system_stt", false)
+    var speakReplies by boolean("speak_replies", false)
+
     // Auto reply and reminders
     var autoReplyEnabled by boolean("auto_reply_enabled", false)
     var autoReplyWhitelist by string("auto_reply_whitelist", "")

@@ -10,6 +10,7 @@ import com.haven.assistant.core.config.AssistantPrefs
 import com.haven.assistant.core.logging.CommandLog
 import com.haven.assistant.core.permissions.PermissionUtils
 import com.haven.assistant.service.AssistantService
+import com.haven.assistant.voice.SystemTts
 
 /**
  * What the settings screen shows. Switches that turn something on or off take effect at
@@ -46,6 +47,12 @@ class SettingsState(context: Context) {
     var globalMicEnabled by mutableStateOf(false)
         private set
     var autoReplyEnabled by mutableStateOf(settings.autoReplyEnabled)
+        private set
+
+    // Voice: saved at once
+    var useSystemStt by mutableStateOf(settings.useSystemStt)
+        private set
+    var speakReplies by mutableStateOf(settings.speakReplies)
         private set
 
     // Chosen on the model screen
@@ -89,6 +96,17 @@ class SettingsState(context: Context) {
         if (on) settings.autoReplyWhitelist = autoReplyWhitelist.trim()
         settings.autoReplyEnabled = on
         autoReplyEnabled = on
+    }
+
+    fun setSystemStt(on: Boolean) {
+        settings.useSystemStt = on
+        useSystemStt = on
+    }
+
+    fun setReadAloud(on: Boolean) {
+        settings.speakReplies = on
+        speakReplies = on
+        if (!on) SystemTts.stop()
     }
 
     /** Puts the two prompt fields back to their defaults. Not stored until Save. */

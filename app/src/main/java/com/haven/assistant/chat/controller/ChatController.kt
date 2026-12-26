@@ -11,13 +11,17 @@ import com.haven.assistant.ai.llm.ToolFollowup
 import com.haven.assistant.ai.stt.SttEngine
 import com.haven.assistant.chat.data.ChatSession
 import com.haven.assistant.chat.data.ChatStore
+import com.haven.assistant.core.config.AppSettings
 import com.haven.assistant.core.config.AssistantPrefs
 import com.haven.assistant.core.logging.CommandLog
 import com.haven.assistant.core.logging.ModelStats
+import com.haven.assistant.core.permissions.PermissionUtils
 import com.haven.assistant.tools.ToolEngine
 import com.haven.assistant.tools.model.DraftReply
 import com.haven.assistant.tools.model.ToolResult
 import com.haven.assistant.voice.BackgroundVoiceListener
+import com.haven.assistant.voice.SystemStt
+import com.haven.assistant.voice.SystemTts
 import com.haven.assistant.voice.VoiceRecorder
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -60,6 +64,7 @@ internal class Conversation(val isAssistant: Boolean, var sessionId: String?) {
 class ChatController(context: Context) {
 
     private val app = context.applicationContext
+    private val settings = AppSettings(app)
     private var current by mutableStateOf(Conversation(isAssistant = true, sessionId = null))
 
     /** The chat the model is replying in, or null when idle. */
@@ -134,6 +139,7 @@ class ChatController(context: Context) {
             return
         }
         input = ""
+        SystemTts.stop()
         if (isDeleteCommand(text)) {
             deleteCurrentChat()
             return
@@ -147,6 +153,7 @@ class ChatController(context: Context) {
     }
 
     fun stop() {
+        SystemTts.stop()
         if (!isGenerating) return
         stopRequested = true
         GgufEngine.stop()
@@ -179,6 +186,7 @@ class ChatController(context: Context) {
         item.draft = null
         val result = ToolEngine.executeConfirmedReply(app, draft)
         item.text = result.answer
+        speak(result.answer)
         save(chat, "assistant", result.answer)
     }
 
@@ -191,6 +199,7 @@ class ChatController(context: Context) {
     private fun replyWithRules(text: String, chat: Conversation) {
         val result = ToolEngine.handleInput(app, text)
         items.add(resultItem(result, chat))
+        speak(result.answer)
         save(chat, "user", text)
         // A draft is saved only after it is sent.
         if (result.draftReply == null) save(chat, "assistant", result.answer)
@@ -250,6 +259,7 @@ class ChatController(context: Context) {
                 reply.canRetry = true
             } else if (reply.text.isNotEmpty()) {
                 collapse(reply)
+                speak(reply.text)
                 saveTurn(chat, userText, timedText, reply.text, modelText = answer)
             }
         }
@@ -293,6 +303,7 @@ class ChatController(context: Context) {
             reply.text = summary.ifEmpty { tool.answer }
             reply.meta = error ?: metaLine(stats, stopped)
             collapse(reply)
+            if (!stopped) speak(reply.text)
             saveTurn(chat, userText, timedText, reply.text, modelText = reply.text)
             val outcome = when {
                 error != null -> "error"
@@ -464,20 +475,33 @@ class ChatController(context: Context) {
 
     // ---- Chat mic ----
 
-    /** Starts or finishes a recording. The screen asks for microphone permission first. */
-    fun toggleMic() {
+    /**
+     * Starts or finishes listening. The screen asks for microphone permission first.
+     * With [stopOnSilence], a Whisper recording ends when the user stops speaking.
+     * Android voice typing always does that by itself.
+     */
+    fun toggleMic(stopOnSilence: Boolean = false) {
         if (isRecording) {
-            finishRecording()
+            // Android sends its result by itself after being told to stop.
+            if (SystemStt.isListening()) SystemStt.stop() else finishRecording()
             return
         }
-        if (GgufEngine.isGenerating() || SttEngine.isBusy()) return
+        val useSystem = settings.useSystemStt && SystemStt.isAvailable(app)
+        if (GgufEngine.isGenerating() || (!useSystem && SttEngine.isBusy())) return
 
+        // Otherwise the mic would hear the reply being read aloud.
+        SystemTts.stop()
         // The background mic must let go of the microphone first.
         BackgroundVoiceListener.setAppForeground(app, true)
+        if (useSystem) {
+            startSystemStt()
+            return
+        }
         val started = VoiceRecorder.start(
             context = app,
             onError = { notice = it },
             onLimitReached = { finishRecording() },
+            stopOnSilence = stopOnSilence,
         )
         if (started) {
             isRecording = true
@@ -488,9 +512,34 @@ class ChatController(context: Context) {
     /** Throws the recording away, for when the screen is left. */
     fun cancelRecording() {
         if (!isRecording) return
-        VoiceRecorder.stopAndGetSamples()
+        if (SystemStt.isListening()) SystemStt.cancel() else VoiceRecorder.stopAndGetSamples()
         isRecording = false
         refreshStatus()
+    }
+
+    private fun startSystemStt() {
+        if (!PermissionUtils.hasMicrophone(app)) {
+            notice = "Microphone permission is not granted."
+            return
+        }
+        val chat = current
+        isRecording = true
+        status = "Listening..."
+        SystemStt.start(
+            context = app,
+            language = settings.sttLanguage,
+            onPartial = { status = it },
+            onResult = { text ->
+                isRecording = false
+                refreshStatus()
+                onHeard(text, chat)
+            },
+            onError = { error ->
+                isRecording = false
+                refreshStatus()
+                notice = error
+            },
+        )
     }
 
     private fun finishRecording() {
@@ -505,13 +554,22 @@ class ChatController(context: Context) {
             when {
                 error != null -> notice = error
                 heard.isEmpty() -> notice = "Could not hear speech"
-                else -> {
-                    // Typed words are kept, and nothing is sent into a different chat.
-                    val alone = input.isBlank()
-                    input = if (alone) heard else "${input.trim()} $heard"
-                    if (alone && current === chat && !GgufEngine.isGenerating()) send()
-                }
+                else -> onHeard(heard, chat)
             }
         }
+    }
+
+    /** Typed words are kept, and nothing is sent into a different chat. */
+    private fun onHeard(heard: String, chat: Conversation) {
+        val alone = input.isBlank()
+        input = if (alone) heard else "${input.trim()} $heard"
+        if (alone && current === chat && !GgufEngine.isGenerating()) send()
+    }
+
+    // ---- Reading aloud ----
+
+    private fun speak(text: String) {
+        // Never talk over an open microphone.
+        if (settings.speakReplies && !isRecording) SystemTts.speak(app, text)
     }
 }
