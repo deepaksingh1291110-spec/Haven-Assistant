@@ -1,7 +1,9 @@
 package com.haven.assistant.tools
 
+import android.app.AlarmManager
 import android.content.Context
 import android.content.Intent
+import android.provider.AlarmClock
 import com.haven.assistant.ai.llm.ThinkingParser
 import com.haven.assistant.core.config.AppConstants
 import com.haven.assistant.core.config.AssistantPrefs
@@ -23,6 +25,7 @@ import com.haven.assistant.tools.model.ToolResult
 import com.haven.assistant.tools.parser.ModelToolCallParser
 import com.haven.assistant.tools.parser.RulesRouter
 import com.haven.assistant.tools.safety.SafetyGate
+import org.json.JSONObject
 import java.util.Calendar
 import java.util.Locale
 
@@ -30,6 +33,14 @@ import java.util.Locale
 object ToolEngine {
 
     private const val MAX_LISTED = 8
+
+    // A DraftReply with one of these as its app is a change waiting for approval.
+    // Its sender is the item's title, and its text holds the details as JSON.
+    private const val TASK_EDIT = "task_edit"
+    private const val TASK_DELETE = "task_delete"
+    private const val EVENT_EDIT = "event_edit"
+    private const val EVENT_DELETE = "event_delete"
+    val CHANGE_KINDS = setOf(TASK_EDIT, TASK_DELETE, EVENT_EDIT, EVENT_DELETE)
     private const val TASK_HELP =
         "Try:\n- remind me to drink water in 10 minutes\n- remind me to study at 9 pm\n" +
             "- remind me every day at 7 am to exercise\n" +
@@ -80,6 +91,7 @@ object ToolEngine {
                 answer = "Assistant is off. Reply was not sent.",
             )
         }
+        if (draft.app in CHANGE_KINDS) return applyChange(context, draft)
         val text = withAiLabel(draft.text)
         val (ok, message) = if (draft.app.equals("sms", ignoreCase = true)) {
             PersonalDataTools.sendSms(context, draft.sender, text)
@@ -186,6 +198,12 @@ object ToolEngine {
 
             "add_task" -> addTask(context, command, tier)
             "list_tasks" -> listTasks(context, command)
+            "edit_task" -> draftTaskChange(context, command, delete = false)
+            "delete_task" -> draftTaskChange(context, command, delete = true)
+            "edit_event" -> draftEventChange(context, command, delete = false)
+            "delete_event" -> draftEventChange(context, command, delete = true)
+            "next_alarm" -> done(command, true to nextAlarm(context))
+            "show_alarms" -> done(command, showAlarms(context))
             "task_help" -> done(command, false to "$target\n\n$TASK_HELP")
             else -> done(command, false to "Unsupported action: ${command.action}")
         }
@@ -321,16 +339,7 @@ object ToolEngine {
 
     private fun listTasks(context: Context, command: Command): ToolResult {
         val now = System.currentTimeMillis()
-        // Active tasks first, then missed, then done.
-        val tasks = TaskStore.all(context).sortedWith(
-            compareBy<Task> {
-                when {
-                    it.done -> 2
-                    TaskScheduler.nextTriggerMillis(it, now) == null -> 1
-                    else -> 0
-                }
-            }.thenBy { TaskScheduler.nextTriggerMillis(it, now) ?: it.createdAt },
-        )
+        val tasks = sortedTasks(context, now)
         if (tasks.isEmpty()) {
             return done(
                 command,
@@ -348,6 +357,233 @@ object ToolEngine {
             ""
         }
         return done(command, true to lines.joinToString("\n\n") + more)
+    }
+
+    /** Active tasks first, then missed, then done. "task 2" means the 2nd of this order. */
+    private fun sortedTasks(context: Context, now: Long): List<Task> =
+        TaskStore.all(context).sortedWith(
+            compareBy<Task> {
+                when {
+                    it.done -> 2
+                    TaskScheduler.nextTriggerMillis(it, now) == null -> 1
+                    else -> 0
+                }
+            }.thenBy { TaskScheduler.nextTriggerMillis(it, now) ?: it.createdAt },
+        )
+
+    // ---- Changing tasks and events ----
+
+    private fun draftTaskChange(context: Context, command: Command, delete: Boolean): ToolResult {
+        val now = System.currentTimeMillis()
+        val tasks = sortedTasks(context, now)
+        if (tasks.isEmpty()) return done(command, false to "There are no saved tasks.")
+        val query = command.target.trim()
+        if (query.isEmpty()) return done(command, false to "Which task? Say its name.")
+
+        val number = query.toIntOrNull()
+        val named = tasks.filter { it.title.contains(query, ignoreCase = true) }
+        val exact = named.filter { it.title.equals(query, ignoreCase = true) }
+        val matches = when {
+            number != null -> listOfNotNull(tasks.getOrNull(number - 1))
+            else -> exact.ifEmpty { named }
+        }
+        if (matches.isEmpty()) return done(command, false to "No task matches \"$query\".")
+        if (matches.size > 1) {
+            val lines = matches.take(MAX_LISTED).joinToString("\n") {
+                "${tasks.indexOf(it) + 1}. ${it.title} (${describe(context, it, now)})"
+            }
+            return done(command, false to "More than one task matches. Say its number:\n$lines")
+        }
+
+        val task = matches.first()
+        val details = JSONObject().put("id", task.id)
+        val current = "${task.title}\n${describe(context, task, now)}"
+        if (delete) {
+            return draft(command, change(TASK_DELETE, task.title, details), "Delete this task?\n$current")
+        }
+
+        val newTitle = command.params["new_title"].orEmpty().trim()
+        val hour = command.params["hour"]?.trim()?.toIntOrNull()
+        val minute = command.params["minute"]?.trim()?.toIntOrNull()
+        if (newTitle.isEmpty() && hour == null && minute == null) {
+            return done(command, false to "What should I change: the name or the time?")
+        }
+        val changes = mutableListOf<String>()
+        if (newTitle.isNotEmpty()) {
+            details.put("title", newTitle)
+            changes += "Name: $newTitle"
+        }
+        if (hour != null || minute != null) {
+            val h = hour ?: task.hour
+            // A new hour without minutes means on the hour.
+            val m = minute ?: if (hour != null) 0 else task.minute
+            if (h !in 0..23 || m !in 0..59) return done(command, false to "What time?")
+            details.put("hour", h).put("minute", m)
+                .put("tomorrow", command.params["tomorrow"] == "true")
+            changes += "Time: ${TimeFormatter.clockText(context, h, m)}"
+        }
+        val preview = "Change this task?\n$current\n\n${changes.joinToString("\n")}"
+        return draft(command, change(TASK_EDIT, task.title, details), preview)
+    }
+
+    private fun draftEventChange(context: Context, command: Command, delete: Boolean): ToolResult {
+        val search = PersonalDataTools.findEvents(context, command.target)
+        search.error?.let { return done(command, false to it) }
+        val events = search.events
+        if (events.isEmpty()) {
+            return done(command, false to "No upcoming event matches \"${command.target}\".")
+        }
+        if (events.size > 1) {
+            val lines = events.joinToString("\n") { "\u2022 ${it.describe()}" }
+            return done(command, false to "More than one event matches. Say the full title:\n$lines")
+        }
+
+        val event = events.first()
+        if (event.repeating || !event.writable) {
+            return done(command, false to "\"${event.title}\" can only be changed in the calendar app.")
+        }
+        val details = JSONObject().put("id", event.id)
+        if (delete) {
+            val preview = "Delete this event?\n${event.describe()}"
+            return draft(command, change(EVENT_DELETE, event.title, details), preview)
+        }
+
+        val newTitle = command.params["new_title"].orEmpty().trim()
+        val hour = command.params["hour"]?.trim()?.toIntOrNull()
+        val date = command.params["date"].orEmpty().trim()
+        val tomorrow = command.params["tomorrow"] == "true"
+        val moved = hour != null || date.isNotEmpty() || tomorrow
+        if (newTitle.isEmpty() && !moved) {
+            return done(command, false to "What should I change: the title, date or time?")
+        }
+        val changes = mutableListOf<String>()
+        if (newTitle.isNotEmpty()) {
+            details.put("title", newTitle)
+            changes += "Title: $newTitle"
+        }
+        if (moved) {
+            if (event.allDay) {
+                return done(command, false to "Change the date of an all-day event in the calendar app.")
+            }
+            val start = newStart(event.start, date, tomorrow, hour, command.params["minute"])
+                ?: return done(command, false to "I could not understand that date or time.")
+            if (start < System.currentTimeMillis()) {
+                return done(command, false to "That time has already passed. Which day?")
+            }
+            details.put("start", start)
+            changes += "New time: ${TimeFormatter.formatWhen(context, start, System.currentTimeMillis())}"
+        }
+        val preview = "Change this event?\n${event.describe()}\n\n${changes.joinToString("\n")}"
+        return draft(command, change(EVENT_EDIT, event.title, details), preview)
+    }
+
+    /** Parts that were not given stay as they were. [date] is yyyy-MM-dd. */
+    private fun newStart(
+        old: Long,
+        date: String,
+        tomorrow: Boolean,
+        hour: Int?,
+        minuteText: String?,
+    ): Long? {
+        val time = Calendar.getInstance().apply { timeInMillis = old }
+        if (date.isNotEmpty()) {
+            val parts = date.split("-").mapNotNull { it.toIntOrNull() }
+            if (parts.size != 3 || parts[1] !in 1..12 || parts[2] !in 1..31) return null
+            time.set(parts[0], parts[1] - 1, parts[2])
+        } else if (tomorrow) {
+            val day = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, 1) }
+            time.set(day.get(Calendar.YEAR), day.get(Calendar.MONTH), day.get(Calendar.DAY_OF_MONTH))
+        }
+        val minute = minuteText?.trim()?.toIntOrNull()
+        if (hour != null) {
+            if (hour !in 0..23) return null
+            time.set(Calendar.HOUR_OF_DAY, hour)
+            time.set(Calendar.MINUTE, minute ?: 0)
+        }
+        if (minute != null && minute !in 0..59) return null
+        return time.timeInMillis
+    }
+
+    private fun change(kind: String, title: String, details: JSONObject) =
+        DraftReply(kind, title, details.toString())
+
+    /** Runs a change the user has approved. */
+    private fun applyChange(context: Context, draft: DraftReply): ToolResult {
+        val details = JSONObject(draft.text)
+        val (ok, message) = if (draft.app == TASK_EDIT || draft.app == TASK_DELETE) {
+            applyTaskChange(context, draft.app, details)
+        } else {
+            val event = PersonalDataTools.findEvents(context, draft.sender).events
+                .firstOrNull { it.id == details.getLong("id") }
+            when {
+                event == null -> false to "That event was not found."
+                draft.app == EVENT_DELETE -> PersonalDataTools.deleteEvent(context, event)
+                else -> PersonalDataTools.updateEvent(
+                    context,
+                    event,
+                    newTitle = details.optString("title").ifEmpty { null },
+                    newStart = if (details.has("start")) details.getLong("start") else null,
+                )
+            }
+        }
+        val outcome = if (ok) "ok" else "failed"
+        CommandLog.add(context, "confirm:${draft.sender}", "user_confirm", draft.app, outcome)
+        return ToolResult(
+            ok = ok,
+            thinking = "1. Action: ${draft.app} (confirmed by user)\n2. Outcome: $message",
+            answer = message,
+        )
+    }
+
+    private fun applyTaskChange(context: Context, kind: String, details: JSONObject): Pair<Boolean, String> {
+        val task = TaskStore.get(context, details.getString("id"))
+            ?: return false to "That task no longer exists."
+        if (kind == TASK_DELETE) {
+            if (!TaskStore.delete(context, task.id)) return false to "Could not delete the task."
+            TaskScheduler.cancel(context, task.id)
+            return true to "Deleted task \"${task.title}\"."
+        }
+
+        val now = System.currentTimeMillis()
+        var updated = task.copy(title = details.optString("title").ifEmpty { task.title })
+        if (details.has("hour")) {
+            val hour = details.getInt("hour")
+            val minute = details.getInt("minute")
+            val once = if (task.repeat == TaskStore.REPEAT_NONE) {
+                nextClockTime(hour, minute, details.optBoolean("tomorrow"), now)
+            } else {
+                0L
+            }
+            updated = updated.copy(
+                hour = hour,
+                minute = minute,
+                onceAtMillis = once,
+                done = false,
+                snoozeUntilMillis = 0L,
+            )
+        }
+        if (!TaskStore.save(context, updated)) return false to "Could not save the task."
+        TaskScheduler.schedule(context, updated)
+        return true to "Updated task \"${updated.title}\"\n${describe(context, updated, now)}"
+    }
+
+    // ---- Clock app alarms ----
+
+    /** Android only tells other apps the time of the next alarm, not the list. */
+    private fun nextAlarm(context: Context): String {
+        val next = context.getSystemService(AlarmManager::class.java).nextAlarmClock
+            ?: return "No alarm is set."
+        val now = System.currentTimeMillis()
+        return "Next alarm: ${TimeFormatter.formatWhen(context, next.triggerTime, now)}"
+    }
+
+    private fun showAlarms(context: Context): Pair<Boolean, String> = try {
+        context.startActivity(
+            Intent(AlarmClock.ACTION_SHOW_ALARMS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+        true to "Opening your alarms. ${nextAlarm(context)}"
+    } catch (_: Exception) {
+        false to "Could not open the clock app. ${nextAlarm(context)}"
     }
 
     private fun describe(context: Context, task: Task, now: Long): String {

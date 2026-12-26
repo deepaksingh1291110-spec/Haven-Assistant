@@ -211,7 +211,11 @@ class ChatController(context: Context) {
     fun cancelDraft(item: ChatItem) {
         val draft = item.draft ?: return
         item.draft = null
-        item.text = "Draft reply to ${draft.sender} cancelled."
+        item.text = if (draft.app in ToolEngine.CHANGE_KINDS) {
+            "Cancelled. \"${draft.sender}\" was not changed."
+        } else {
+            "Draft reply to ${draft.sender} cancelled."
+        }
     }
 
     private fun replyWithRules(text: String, chat: Conversation) {

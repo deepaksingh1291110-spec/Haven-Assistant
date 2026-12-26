@@ -18,6 +18,9 @@ object ModelToolCallParser {
         "set_alarm", "open_maps", "web_search", "get_location",
         "search_contacts", "get_call_log", "get_sms", "send_sms",
         "get_calendar", "add_calendar_event",
+        // Edits and deletes only make a draft that the user has to confirm.
+        "edit_task", "delete_task", "edit_event", "delete_event",
+        "next_alarm", "show_alarms",
     )
 
     /** Wrappers that some models put around the JSON. */

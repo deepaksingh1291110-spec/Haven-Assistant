@@ -217,6 +217,145 @@ object PersonalDataTools {
         }
     }
 
+    /** One upcoming event that a command may refer to. */
+    data class CalendarEvent(
+        val id: Long,
+        val title: String,
+        val start: Long,
+        val end: Long,
+        val allDay: Boolean,
+        val repeating: Boolean,
+        val writable: Boolean,
+    ) {
+        /** For showing which event is meant. */
+        fun describe(): String {
+            // All-day events are stored as UTC midnight.
+            val format = if (allDay) {
+                SimpleDateFormat("dd MMM", Locale.US)
+                    .apply { timeZone = TimeZone.getTimeZone("UTC") }
+            } else {
+                SimpleDateFormat("dd MMM HH:mm", Locale.US)
+            }
+            return "$title — ${format.format(Date(start))}"
+        }
+    }
+
+    /** [error] is set when the calendar could not be read. */
+    data class EventSearch(val events: List<CalendarEvent>, val error: String? = null)
+
+    /** Upcoming events whose title contains [query]. A repeating event is listed once. */
+    fun findEvents(context: Context, query: String): EventSearch {
+        val name = query.trim()
+        if (name.isEmpty()) return EventSearch(emptyList(), "Which event? Say its title.")
+        if (!PermissionUtils.isGranted(context, Manifest.permission.READ_CALENDAR)) {
+            return EventSearch(
+                emptyList(),
+                "Calendar permission is not granted yet. Enable it in Settings → Tools.",
+            )
+        }
+        return try {
+            val now = System.currentTimeMillis()
+            val uri = CalendarContract.Instances.CONTENT_URI.buildUpon().also {
+                ContentUris.appendId(it, now - DAY_MILLIS)
+                ContentUris.appendId(it, now + 365 * DAY_MILLIS)
+            }.build()
+            val columns = arrayOf(
+                CalendarContract.Instances.EVENT_ID,
+                CalendarContract.Instances.TITLE,
+                CalendarContract.Instances.BEGIN,
+                CalendarContract.Instances.END,
+                CalendarContract.Instances.ALL_DAY,
+                CalendarContract.Instances.RRULE,
+                CalendarContract.Instances.RDATE,
+                CalendarContract.Instances.ORIGINAL_ID,
+                CalendarContract.Instances.CALENDAR_ACCESS_LEVEL,
+            )
+            val events = rows(
+                context, uri, columns,
+                sort = "${CalendarContract.Instances.BEGIN} ASC",
+                limit = 500,
+                keep = {
+                    it.getString(1).orEmpty().contains(name, ignoreCase = true) &&
+                        it.getLong(3) >= now
+                },
+            ) {
+                CalendarEvent(
+                    id = it.getLong(0),
+                    title = it.getString(1).orEmpty(),
+                    start = it.getLong(2),
+                    end = it.getLong(3),
+                    allDay = it.getInt(4) == 1,
+                    // ORIGINAL_ID marks a changed copy of one day of a series.
+                    repeating = !it.getString(5).isNullOrEmpty() ||
+                        !it.getString(6).isNullOrEmpty() || !it.isNull(7),
+                    writable = it.getInt(8) >= CalendarContract.Calendars.CAL_ACCESS_CONTRIBUTOR,
+                )
+            }.distinctBy { it.id }
+
+            // A full title wins over a partial one.
+            val exact = events.filter { it.title.equals(name, ignoreCase = true) }
+            EventSearch(exact.ifEmpty { events }.take(10))
+        } catch (e: Exception) {
+            EventSearch(emptyList(), "Could not read calendar: ${e.message ?: "unknown error"}")
+        }
+    }
+
+    /** Renames or moves an event. A moved event keeps its length. */
+    fun updateEvent(
+        context: Context,
+        event: CalendarEvent,
+        newTitle: String? = null,
+        newStart: Long? = null,
+    ): Pair<Boolean, String> {
+        val title = newTitle?.trim()?.takeIf(String::isNotEmpty)
+        if (title == null && newStart == null) return false to "Nothing to change."
+        if (event.allDay && newStart != null) {
+            return false to "Change the date of an all-day event in the calendar app."
+        }
+        val values = ContentValues().apply {
+            if (title != null) put(CalendarContract.Events.TITLE, title)
+            if (newStart != null) {
+                put(CalendarContract.Events.DTSTART, newStart)
+                put(CalendarContract.Events.DTEND, newStart + (event.end - event.start))
+            }
+        }
+        return change(context, event, "Changed") { uri ->
+            context.contentResolver.update(uri, values, null, null)
+        }
+    }
+
+    fun deleteEvent(context: Context, event: CalendarEvent): Pair<Boolean, String> =
+        change(context, event, "Deleted") { uri ->
+            context.contentResolver.delete(uri, null, null)
+        }
+
+    private inline fun change(
+        context: Context,
+        event: CalendarEvent,
+        done: String,
+        block: (Uri) -> Int,
+    ): Pair<Boolean, String> {
+        if (!PermissionUtils.isGranted(context, Manifest.permission.WRITE_CALENDAR)) {
+            return false to "Calendar permission is not granted yet. Enable it in Settings → Tools."
+        }
+        // One command must not wipe or move a whole series.
+        if (event.repeating) {
+            return false to "\"${event.title}\" repeats. Change it in the calendar app."
+        }
+        if (!event.writable) return false to "\"${event.title}\" is in a read-only calendar."
+
+        return try {
+            val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, event.id)
+            if (block(uri) > 0) {
+                true to "$done calendar event \"${event.title}\"."
+            } else {
+                false to "That event was not found."
+            }
+        } catch (e: Exception) {
+            false to "Could not change the event: ${e.message ?: "unknown error"}"
+        }
+    }
+
     private fun dateFormat() = SimpleDateFormat("dd MMM HH:mm", Locale.US)
 
     /** Checks the permission, then turns any read error into a message. */

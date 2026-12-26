@@ -1,5 +1,6 @@
 package com.haven.assistant.feature.chat
 
+import com.haven.assistant.tools.ToolEngine
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -87,9 +88,10 @@ private fun ReplyCard(item: ChatItem, controller: ChatController, maxWidth: Dp) 
         if (item.meta.isNotEmpty()) {
             Text(item.meta, color = HavenColors.Soft, fontSize = 12.sp)
         }
-        if (item.draft != null) {
+        item.draft?.let { draft ->
+            // Task and event changes use the same buttons as a message draft.
             ButtonRow(
-                main = "Send Reply",
+                main = if (draft.app in ToolEngine.CHANGE_KINDS) "Confirm" else "Send Reply",
                 onMain = { controller.confirmDraft(item) },
                 other = "Cancel",
                 onOther = { controller.cancelDraft(item) },
