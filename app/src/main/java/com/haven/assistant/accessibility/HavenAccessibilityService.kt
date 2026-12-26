@@ -72,12 +72,20 @@ class HavenAccessibilityService : AccessibilityService() {
 
     /**
      * Lets the model choose the steps. [task] must be the user's own words, never text
-     * written by the model or received from someone.
+     * written by the model or received from someone. The model's [appName], [personName]
+     * and [message] are only hints; the name and message are checked against [task].
      */
-    fun runAgent(task: String, allowedApps: Set<String>, onDone: (String) -> Unit) {
+    fun runAgent(
+        task: String,
+        allowedApps: Set<String>,
+        appName: String? = null,
+        personName: String? = null,
+        message: String? = null,
+        onDone: (String) -> Unit,
+    ) {
         if (running != null || agent != null) return onDone("I am still doing the last command.")
         choice = null
-        val next = ScreenAgent(this, task, allowedApps) { text ->
+        val next = ScreenAgent(this, task, allowedApps, appName, personName, message) { text ->
             agent = null
             onDone(text)
         }

@@ -117,8 +117,14 @@ object ToolEngine {
         return screenResult(true, atOnce ?: "Working on it.")
     }
 
-    // The model only asks for screen control. The task is the user's own message.
-    private fun startScreenTask(context: Context, userInput: String, tier: SpeakerTier): ToolResult {
+    // The task is the user's own message. The model's details are only hints, and the
+    // permit checks the name and message against those words.
+    private fun startScreenTask(
+        context: Context,
+        command: Command,
+        userInput: String,
+        tier: SpeakerTier,
+    ): ToolResult {
         val service = HavenAccessibilityService.instance
         val problem = when {
             !AssistantPrefs(context).isEnabled -> "Assistant is switched off."
@@ -134,7 +140,13 @@ object ToolEngine {
         var atOnce: String? = null
         var returned = false
         val allowed = AppSettings(context).allowedScreenApps
-        service.runAgent(userInput, allowed) { text ->
+        service.runAgent(
+            task = userInput,
+            allowedApps = allowed,
+            appName = command.params["app"],
+            personName = command.params["person"],
+            message = command.params["message"],
+        ) { text ->
             if (returned) {
                 showScreenResult(app, text)
             } else {
@@ -188,7 +200,7 @@ object ToolEngine {
     ): ToolResult? {
         val command = ModelToolCallParser.parse(rawAnswer) ?: return null
         if (command.action == "screen_task") {
-            return startScreenTask(context, userInput, tier)
+            return startScreenTask(context, command, userInput, tier)
                 .copy(modelJson = ThinkingParser.strip(rawAnswer))
         }
         val result = execute(context, command, userInput, tier)
