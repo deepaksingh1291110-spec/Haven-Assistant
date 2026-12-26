@@ -159,16 +159,6 @@ class ChatController(context: Context) {
         items.forEach { it.canRetry = false }
         val question = ChatItem(isUser = true, text = text)
         items.add(question)
-        // Screen commands run by rules, from the user's own words, even with a model loaded.
-        val screen = ToolEngine.handleScreen(app, text)
-        if (screen != null) {
-            val chat = current
-            items.add(resultItem(screen, chat))
-            speak(screen.answer)
-            save(chat, "user", text)
-            save(chat, "assistant", screen.answer)
-            return
-        }
         // Typed chat goes straight to the model. Without one, the rules answer.
         if (usesModel()) replyWithModel(question, current) else replyWithRules(text, current)
     }
