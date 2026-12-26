@@ -117,6 +117,35 @@ object ToolEngine {
         return screenResult(true, atOnce ?: "Working on it.")
     }
 
+    // The model only asks for screen control. The task is the user's own message.
+    private fun startScreenTask(context: Context, userInput: String, tier: SpeakerTier): ToolResult {
+        val service = HavenAccessibilityService.instance
+        val problem = when {
+            !AssistantPrefs(context).isEnabled -> "Assistant is switched off."
+            tier != SpeakerTier.OWNER -> "Only the owner can control the screen."
+            Looper.myLooper() != Looper.getMainLooper() -> "Screen control works only from the chat."
+            SafetyGate.isLocked(context) -> "Unlock your phone first."
+            service == null -> "First turn on Screen control in Settings > Tools."
+            else -> null
+        }
+        if (problem != null || service == null) return screenResult(false, problem.orEmpty())
+
+        val app = context.applicationContext
+        var atOnce: String? = null
+        var returned = false
+        val allowed = AppSettings(context).allowedScreenApps
+        service.runAgent(userInput, allowed) { text ->
+            if (returned) {
+                showScreenResult(app, text)
+            } else {
+                atOnce = text
+            }
+        }
+        returned = true
+        CommandLog.add(context, userInput, "gguf", "screen_task", "started")
+        return screenResult(true, atOnce ?: "Working on it.")
+    }
+
     private fun screenResult(ok: Boolean, answer: String) = ToolResult(
         ok = ok,
         thinking = "1. Layer: rules\n2. Action: screen control",
@@ -158,6 +187,10 @@ object ToolEngine {
         tier: SpeakerTier = SpeakerTier.OWNER,
     ): ToolResult? {
         val command = ModelToolCallParser.parse(rawAnswer) ?: return null
+        if (command.action == "screen_task") {
+            return startScreenTask(context, userInput, tier)
+                .copy(modelJson = ThinkingParser.strip(rawAnswer))
+        }
         val result = execute(context, command, userInput, tier)
         val isMessage = command.action == "reply_message" || command.action == "send_sms"
         return result.copy(

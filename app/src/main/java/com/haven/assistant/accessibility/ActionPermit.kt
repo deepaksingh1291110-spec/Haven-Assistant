@@ -101,8 +101,20 @@ class ActionPermit private constructor(
                 "|\\s+that|\\s+saying|\\s*:)\\s+(.+)$",
             FLAGS,
         )
-        private val HINGLISH = Regex("^(?:whatsapp (?:par|pe|me) )?(.{1,40}?) ko (.+)$", FLAGS)
-        private val HINGLISH_SAY = Regex("^(?:bolo|bol do|batao|bata do|likho)(?: ki)?\\s+(.+)$", FLAGS)
+        private val HINGLISH = Regex(
+            "^(?:(?:whatsapp|telegram|instagram|insta) (?:par|pe|me|mein) )?(.{1,40}?) (?:ko|को) (.+)$",
+            FLAGS,
+        )
+        private val HINGLISH_SAY = Regex(
+            "^(?:(?:whatsapp|telegram|instagram|insta) (?:par|pe|me|mein) )?" +
+                "(?:bolo|bol do|bol de|bol|batao|bata do|bata de|likho|likh do|kaho|keh do|" +
+                "बोलो|बोल दो|बताओ|बता दो|लिखो)(?: (?:ki|ke|कि))?\\s+(.+)$",
+            FLAGS,
+        )
+        private val HINGLISH_SEND = Regex(
+            "\\s*(?:bhejo|bhej do|bhej de|send karo|send kar do|भेजो|भेज दो)$",
+            RegexOption.IGNORE_CASE,
+        )
         private val SEND_TO = Regex("^(.*?\\bsend)\\s+(.+)\\s+to\\s+(.+?)$", FLAGS)
         private val TYPE = Regex("^((?:.*?\\b(?:and|then)\\s+)?(?:type|write))\\s+(.+)$", FLAGS)
         private val AND_SEND = Regex("\\s+(?:and|then|aur)\\s+(?:send(?: it)?|bhej do)$", RegexOption.IGNORE_CASE)
@@ -196,8 +208,19 @@ class ActionPermit private constructor(
                     scan = ""
                     sends = true
                 } else {
-                    scan = rest
-                    sends = has(normalize(rest), SEND_WORDS) && !isNegated(rest)
+                    val thing = rest.replace(HINGLISH_SEND, "").trim()
+                    // Only "mat bhejo" forbids sending. "main nahi aaunga bhej do" is a message.
+                    val forbidden = words(normalize(thing)).lastOrNull() in setOf("mat", "nahi", "na")
+                    sends = has(normalize(rest), SEND_WORDS) && !forbidden
+                    // "apni photo bhejo" asks for the gallery. "main aa raha hu bhej do" is text.
+                    val asksFile = words(normalize(thing)).size <= 5 &&
+                        actsFor(normalize(thing)).isNotEmpty()
+                    if (sends && !asksFile) {
+                        message = quoted ?: thing.ifBlank { null }
+                        scan = "bhejo"
+                    } else {
+                        scan = rest
+                    }
                 }
                 money = isMoney(rest.takeIf { say == null }.orEmpty())
             } else if (sendTo != null) {

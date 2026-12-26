@@ -21,6 +21,8 @@ object ModelToolCallParser {
         // Edits and deletes only make a draft that the user has to confirm.
         "edit_task", "delete_task", "edit_event", "delete_event",
         "next_alarm", "show_alarms",
+        // Takes no arguments: the task is always the user's own message.
+        "screen_task",
     )
 
     /** Wrappers that some models put around the JSON. */

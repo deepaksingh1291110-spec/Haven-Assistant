@@ -40,6 +40,7 @@ class HavenAccessibilityService : AccessibilityService() {
     private val handler = Handler(Looper.getMainLooper())
     private var running: Job? = null
     private var choice: Choice? = null
+    private var agent: ScreenAgent? = null
 
     override fun onServiceConnected() {
         instance = this
@@ -58,7 +59,7 @@ class HavenAccessibilityService : AccessibilityService() {
 
     /** [command] is the user's own words. [onDone] receives the text to show. */
     fun run(command: String, allowedApps: Set<String>, onDone: (String) -> Unit) {
-        if (running != null) return onDone("I am still doing the last command.")
+        if (running != null || agent != null) return onDone("I am still doing the last command.")
         choice = null
         val permit = ActionPermit.from(command)
         permit.refusal?.let { return onDone(it) }
@@ -67,6 +68,21 @@ class HavenAccessibilityService : AccessibilityService() {
         val job = Job(permit, allowedApps, ArrayDeque(steps), onDone)
         running = job
         next(job)
+    }
+
+    /**
+     * Lets the model choose the steps. [task] must be the user's own words, never text
+     * written by the model or received from someone.
+     */
+    fun runAgent(task: String, allowedApps: Set<String>, onDone: (String) -> Unit) {
+        if (running != null || agent != null) return onDone("I am still doing the last command.")
+        choice = null
+        val next = ScreenAgent(this, task, allowedApps) { text ->
+            agent = null
+            onDone(text)
+        }
+        agent = next
+        next.start()
     }
 
     /** Returns false if [text] is not an answer to the last question. */
@@ -89,6 +105,7 @@ class HavenAccessibilityService : AccessibilityService() {
     }
 
     fun stop() {
+        agent?.stop()
         handler.removeCallbacksAndMessages(null)
         choice = null
         running?.let { finish(it, "Stopped.") }
