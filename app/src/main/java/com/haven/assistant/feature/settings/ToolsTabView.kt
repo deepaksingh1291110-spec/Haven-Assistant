@@ -122,8 +122,8 @@ private fun SwitchesCard(state: SettingsState) {
             )
             HavenDivider()
             SwitchRow(
-                title = "Read replies aloud",
-                description = "Use the phone's text to voice for assistant replies.",
+                title = "Speak replies to voice messages",
+                description = "Mic messages get a spoken reply. Typed messages stay silent.",
                 checked = state.speakReplies,
                 onCheckedChange = state::setReadAloud,
             )

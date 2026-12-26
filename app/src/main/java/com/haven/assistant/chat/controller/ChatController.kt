@@ -84,6 +84,14 @@ class ChatController(context: Context) {
     var isRecording by mutableStateOf(false)
         private set
 
+    /** True while the model writes its answer, not while it is only thinking. */
+    var isAnswering by mutableStateOf(false)
+        private set
+
+    /** Whether the current reply will be read aloud. */
+    var readAloud by mutableStateOf(false)
+        private set
+
     /** A short message to show once, such as a toast. */
     var notice by mutableStateOf<String?>(null)
 
@@ -126,7 +134,8 @@ class ChatController(context: Context) {
 
     // ---- Sending ----
 
-    fun send() {
+    /** [fromVoice] is true for spoken messages. Only those are read aloud by default. */
+    fun send(fromVoice: Boolean = false) {
         val text = input.trim()
         if (text.isEmpty()) return
         if (GgufEngine.isGenerating()) {
@@ -140,6 +149,7 @@ class ChatController(context: Context) {
         }
         input = ""
         SystemTts.stop()
+        readAloud = fromVoice && settings.speakReplies
         if (isDeleteCommand(text)) {
             deleteCurrentChat()
             return
@@ -150,6 +160,12 @@ class ChatController(context: Context) {
         items.add(question)
         // Typed chat goes straight to the model. Without one, the rules answer.
         if (usesModel()) replyWithModel(question, current) else replyWithRules(text, current)
+    }
+
+    /** The speaker button: turns reading on or off for the reply being written. */
+    fun toggleReadAloud() {
+        readAloud = !readAloud
+        if (!readAloud) SystemTts.stop()
     }
 
     fun stop() {
@@ -171,6 +187,7 @@ class ChatController(context: Context) {
         val chat = reply.chat ?: return
         if (GgufEngine.isGenerating()) return
         items.remove(reply)
+        readAloud = false
         replyWithModel(question, chat)
     }
 
@@ -325,6 +342,7 @@ class ChatController(context: Context) {
     ) {
         running = chat
         isGenerating = true
+        isAnswering = false
         val live = StringBuilder()
 
         GgufEngine.generateAsync(
@@ -341,9 +359,14 @@ class ChatController(context: Context) {
                 val parsed = ThinkingParser.parse(live.toString())
                 reply.thinking = joinThinking(thinkingBefore, parsed.thinking)
                 reply.text = parsed.answer
+                // A tool call is not an answer, so it does not count.
+                val start = parsed.answer.trimStart()
+                isAnswering = start.isNotEmpty() && !start.startsWith("<") &&
+                    !start.startsWith("{") && !start.startsWith("```json")
             },
             onComplete = { output, stats, error ->
                 isGenerating = false
+                isAnswering = false
                 running = null
                 refreshStatus()
                 onDone(output, stats, error)
@@ -563,13 +586,13 @@ class ChatController(context: Context) {
     private fun onHeard(heard: String, chat: Conversation) {
         val alone = input.isBlank()
         input = if (alone) heard else "${input.trim()} $heard"
-        if (alone && current === chat && !GgufEngine.isGenerating()) send()
+        if (alone && current === chat && !GgufEngine.isGenerating()) send(fromVoice = true)
     }
 
     // ---- Reading aloud ----
 
     private fun speak(text: String) {
         // Never talk over an open microphone.
-        if (settings.speakReplies && !isRecording) SystemTts.speak(app, text)
+        if (readAloud && !isRecording) SystemTts.speak(app, text)
     }
 }

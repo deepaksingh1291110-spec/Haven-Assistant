@@ -1,5 +1,13 @@
 package com.haven.assistant.feature.chat
 
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.Canvas
 import android.Manifest
 import android.app.Application
 import android.content.Intent
@@ -267,28 +275,79 @@ private fun InputBar(controller: ChatController) {
                 }
             },
         )
-        Text(
-            if (controller.isRecording) "Stop" else "Mic",
-            modifier = Modifier
-                .clip(CircleShape)
-                .background(
-                    if (controller.isRecording) HavenColors.WarningFill else HavenColors.Card,
-                )
-                .clickable(enabled = !controller.isGenerating) {
-                    if (PermissionUtils.hasMicrophone(context)) {
-                        controller.toggleMic()
-                    } else {
-                        askForMic.launch(Manifest.permission.RECORD_AUDIO)
+        // While the answer is being written, the mic turns into a speaker switch.
+        if (controller.isGenerating && controller.isAnswering) {
+            SpeakerButton(on = controller.readAloud, onClick = controller::toggleReadAloud)
+        } else {
+            Text(
+                if (controller.isRecording) "Stop" else "Mic",
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(
+                        if (controller.isRecording) HavenColors.WarningFill else HavenColors.Card,
+                    )
+                    .clickable(enabled = !controller.isGenerating) {
+                        if (PermissionUtils.hasMicrophone(context)) {
+                            controller.toggleMic()
+                        } else {
+                            askForMic.launch(Manifest.permission.RECORD_AUDIO)
+                        }
                     }
-                }
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            color = if (controller.isRecording) HavenColors.WarningText else HavenColors.Title,
-            fontSize = 14.sp,
-        )
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                color = if (controller.isRecording) HavenColors.WarningText else HavenColors.Title,
+                fontSize = 14.sp,
+            )
+        }
         SendButton(
             active = controller.input.isNotBlank(),
             isStop = controller.isGenerating,
             onClick = { if (controller.isGenerating) controller.stop() else controller.send() },
         )
+    }
+}
+
+/** A speaker symbol. Sound waves mean the reply will be read aloud. */
+@Composable
+private fun SpeakerButton(on: Boolean, onClick: () -> Unit) {
+    val color = if (on) HavenColors.Green else HavenColors.Soft
+    Box(
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(if (on) HavenColors.GreenFill else HavenColors.Card)
+            .clickable(
+                onClickLabel = if (on) "Turn voice off" else "Read this reply aloud",
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+    ) {
+        Canvas(Modifier.size(20.dp)) {
+            val w = size.width
+            val h = size.height
+            val speaker = Path().apply {
+                moveTo(w * 0.05f, h * 0.35f)
+                lineTo(w * 0.25f, h * 0.35f)
+                lineTo(w * 0.5f, h * 0.12f)
+                lineTo(w * 0.5f, h * 0.88f)
+                lineTo(w * 0.25f, h * 0.65f)
+                lineTo(w * 0.05f, h * 0.65f)
+                close()
+            }
+            drawPath(speaker, color)
+            if (on) {
+                val line = Stroke(width = w * 0.08f, cap = StrokeCap.Round)
+                listOf(0.18f, 0.36f).forEach { radius ->
+                    drawArc(
+                        color = color,
+                        startAngle = -45f,
+                        sweepAngle = 90f,
+                        useCenter = false,
+                        topLeft = Offset(w * (0.55f - radius), h * (0.5f - radius)),
+                        size = Size(w * radius * 2, h * radius * 2),
+                        style = line,
+                    )
+                }
+            }
+        }
     }
 }
