@@ -1,11 +1,19 @@
 package com.haven.assistant.tools
 
 import android.app.AlarmManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.Looper
 import android.provider.AlarmClock
+import android.widget.Toast
+import com.haven.assistant.accessibility.HavenAccessibilityService
 import com.haven.assistant.ai.llm.ThinkingParser
 import com.haven.assistant.core.config.AppConstants
+import com.haven.assistant.core.config.AppSettings
 import com.haven.assistant.core.config.AssistantPrefs
 import com.haven.assistant.core.logging.CommandLog
 import com.haven.assistant.core.permissions.PermissionUtils
@@ -33,6 +41,8 @@ import java.util.Locale
 object ToolEngine {
 
     private const val MAX_LISTED = 8
+    private const val SCREEN_CHANNEL = "screen_control"
+    private const val SCREEN_NOTIFICATION = 7301
 
     // A DraftReply with one of these as its app is a change waiting for approval.
     // Its sender is the item's title, and its text holds the details as JSON.
@@ -64,6 +74,80 @@ object ToolEngine {
             )
         }
         return execute(context, command, input, tier)
+    }
+
+    /**
+     * Runs a screen command, or takes the answer to "which one?". Returns null when
+     * [input] is neither. Only the chat may call this, with the user's own typed or spoken
+     * words: model replies, messages and tasks never control the screen.
+     */
+    fun handleScreen(context: Context, input: String): ToolResult? {
+        if (Looper.myLooper() != Looper.getMainLooper()) return null
+        val command = RulesRouter.parse(input)
+        val isCommand = command.action == "screen"
+        val service = HavenAccessibilityService.instance
+        if (!isCommand && service == null) return null
+        if (!AssistantPrefs(context).isEnabled) {
+            return if (isCommand) screenResult(false, "Assistant is switched off.") else null
+        }
+        if (service == null) {
+            return screenResult(false, "First turn on Screen control in Settings > Tools.")
+        }
+
+        // A problem found at once is shown in the chat. Later results arrive while
+        // another app is open, so they are shown as a notification.
+        val app = context.applicationContext
+        var atOnce: String? = null
+        var returned = false
+        val onDone: (String) -> Unit = { text ->
+            if (returned) {
+                showScreenResult(app, text)
+            } else {
+                atOnce = text
+            }
+        }
+        if (isCommand) {
+            val allowed = AppSettings(context).allowedScreenApps
+            service.run(command.target, allowed, onDone)
+        } else if (!service.answer(input, onDone)) {
+            return null
+        }
+        returned = true
+        CommandLog.add(context, input, "rules", "screen", "started")
+        return screenResult(true, atOnce ?: "Working on it.")
+    }
+
+    private fun screenResult(ok: Boolean, answer: String) = ToolResult(
+        ok = ok,
+        thinking = "1. Layer: rules\n2. Action: screen control",
+        answer = answer,
+        action = "screen",
+        skipModelFollowup = true,
+    )
+
+    // A toast cuts long text, so a notification holds the full list of names.
+    private fun showScreenResult(context: Context, text: String) {
+        Toast.makeText(context, text, Toast.LENGTH_LONG).show()
+        val manager = context.getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(
+            NotificationChannel(
+                SCREEN_CHANNEL,
+                "Screen control",
+                NotificationManager.IMPORTANCE_HIGH,
+            ),
+        )
+        val builder = Notification.Builder(context, SCREEN_CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle("Haven")
+            .setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setAutoCancel(true)
+        context.packageManager.getLaunchIntentForPackage(context.packageName)?.let { open ->
+            builder.setContentIntent(
+                PendingIntent.getActivity(context, 0, open, PendingIntent.FLAG_IMMUTABLE),
+            )
+        }
+        manager.notify(SCREEN_NOTIFICATION, builder.build())
     }
 
     /** Returns null when the model replied with normal chat text. */
@@ -153,6 +237,12 @@ object ToolEngine {
             "get_status" -> done(command, true to SystemInfoTools.getStatusSummary(context))
             "battery_storage" -> done(command, true to SystemInfoTools.getBatteryAndStorage(context))
             "get_location" -> done(command, SystemInfoTools.getLastLocation(context))
+
+            // Reached only from voice triggers, tasks or the model, never from the chat.
+            "screen" -> done(
+                command,
+                false to "Screen commands work only when you type or speak them in Haven's chat.",
+            )
 
             "open_panel" -> done(command, AppIntentTools.openPanel(context, target))
             "open_app" -> done(command, AppIntentTools.openApp(context, target))

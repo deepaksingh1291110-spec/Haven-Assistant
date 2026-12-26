@@ -24,6 +24,13 @@ object RulesRouter {
     private val findContact = pattern("""^(?:find contact|search contact|contact)\s+(.+)""")
     private val openApp = pattern("""^(?:open|launch)\s+(.+)""")
 
+    // Only "open an app, then do something in it" is a screen command. A bare "tap" or
+    // "type" typed into Haven would have no other app to work in.
+    private val screenSteps = pattern(
+        """${POLITE}((?:open|launch)\s+.+?\s+(?:and|then)\s+""" +
+            """(?:tap|click|press|type|write|scroll|go back|send)\b.*)""",
+    )
+
     private val timerPart = Regex("""(\d+)\s*(hours?|hrs?|minutes?|mins?|seconds?|secs?)\b""")
     private val volumeNumber = Regex("""\bvolume\s+(?:to\s+)?(\d{1,3})""")
     private val number = Regex("""\d{1,3}""")
@@ -33,6 +40,9 @@ object RulesRouter {
         // Speech-to-text adds final punctuation, which would break exact matches.
         val phrase = text.trimEnd('.', '!', '?', ' ')
         val lower = phrase.lowercase()
+
+        // Screen steps go first, as the text to type may hold words used by other rules.
+        screenSteps.find(phrase)?.let { return Command("screen", target = it.groupValues[1]) }
 
         // Reminders first: their text may contain words used by other rules.
         ReminderParser.parse(text)?.let { return it }

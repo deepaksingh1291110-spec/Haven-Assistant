@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_description">Lets Haven read the screen, tap, type, scroll and go back when you ask it to. It works only in apps you allow, and Haven\'s own rules block payment apps, password fields and payment screens. No screenshots are taken.</string>
+</resources>

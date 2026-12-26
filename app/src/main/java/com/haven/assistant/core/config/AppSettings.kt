@@ -48,6 +48,14 @@ class AppSettings(context: Context) {
     var autoReplyWhitelist by string("auto_reply_whitelist", "")
     var vibrateSeconds by int("vibrate_seconds", 3)
 
+    // Screen control. Empty means no app may be controlled.
+    private var screenApps by string("screen_apps", "")
+    var allowedScreenApps: Set<String>
+        get() = screenApps.split(',').filter { it.isNotEmpty() }.toSet()
+        set(value) {
+            screenApps = value.sorted().joinToString(",")
+        }
+
     // Saved by the old settings screen but never used
     var backend by string("backend", "GPU")
     var rulesEnabled by boolean("rules_enabled", true)

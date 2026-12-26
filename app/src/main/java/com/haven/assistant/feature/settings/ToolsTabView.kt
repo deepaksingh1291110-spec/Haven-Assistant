@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,6 +23,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.haven.assistant.accessibility.HavenAccessibilityService
 import com.haven.assistant.core.permissions.PermissionUtils
 import com.haven.assistant.messaging.HavenNotificationListener
 import com.haven.assistant.ui.theme.HavenCard
@@ -47,6 +49,7 @@ fun ToolsTab(
     Column(modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         SwitchesCard(state)
         AccessCard(refreshKey, onOpenTasks)
+        AllowedAppsCard()
     }
 }
 
@@ -189,6 +192,9 @@ private fun AccessCard(refreshKey: Int, onOpenTasks: () -> Unit) {
                     askForData.launch(access.missing.toTypedArray())
                 }
             }
+            AccessRow("Screen control (Accessibility)", access.screen) {
+                open(context, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
             AccessRow("App info (restricted settings)", null) {
                 open(context, PermissionUtils.appDetailsIntent(context))
             }
@@ -203,6 +209,7 @@ private class Access(
     val battery: Boolean,
     val writeSettings: Boolean,
     val dnd: Boolean,
+    val screen: Boolean,
     val missing: List<String>,
 ) {
     companion object {
@@ -215,6 +222,7 @@ private class Access(
             battery = PermissionUtils.isIgnoringBatteryLimit(context),
             writeSettings = PermissionUtils.canWriteSettings(context),
             dnd = PermissionUtils.hasDndAccess(context),
+            screen = HavenAccessibilityService.instance != null,
             missing = PermissionUtils.missing(context, PermissionUtils.DATA_PERMISSIONS),
         )
     }

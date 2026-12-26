@@ -117,6 +117,19 @@
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
         </service>
+        <!-- Off until the user switches it on in Android's Accessibility settings. -->
+        <service
+            android:name=".accessibility.HavenAccessibilityService"
+            android:exported="true"
+            android:label="Haven Assistant"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_config" />
+        </service>
         <receiver
             android:name=".service.BootReceiver"
             android:exported="false">
