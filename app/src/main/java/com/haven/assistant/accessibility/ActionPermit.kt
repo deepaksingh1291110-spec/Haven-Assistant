@@ -30,7 +30,11 @@ class ActionPermit private constructor(
     val refusal: String?,
 ) {
 
-    fun allows(act: ScreenAct): Boolean = refusal == null && act in allowed
+    fun allows(act: ScreenAct): Boolean = refusal == null && act in usable
+
+    // Nothing is ever sent while the app does not know who it is for.
+    private val usable: Set<ScreenAct>
+        get() = if (person == null) allowed - ScreenAct.SEND else allowed
 
     /** Returns why a button with this [label] may not be tapped, or null if it may. */
     fun blockedReason(label: String): String? {
@@ -38,8 +42,31 @@ class ActionPermit private constructor(
         val text = normalize(label)
         if (has(text, MONEY_BUTTONS)) return "Payments are always blocked."
         val needed = actsFor(text)
-        if (needed.isEmpty() || needed.any { it in allowed }) return null
+        if (needed.isEmpty() || needed.any { it in usable }) return null
         return "Your command did not ask for this: ${label.trim().take(40)}"
+    }
+
+    /**
+     * Adds the name and message the model understood from [command], after checking them.
+     * A name must be about 50% or more like the user's words, with numbers exact. A
+     * message must be the user's own words. The model cannot unlock any other action.
+     */
+    fun withModelDetails(command: String, name: String?, text: String?): ActionPermit {
+        if (refusal != null) return this
+        val said = words(normalize(command))
+        val newName = name?.trim()?.takeIf { it.isNotEmpty() }
+        val newText = text?.trim()?.takeIf { it.isNotEmpty() }
+        val problem = when {
+            newName != null && !wasSaid(newName, said) ->
+                "I did not hear a name like \"$newName\" in your command."
+            newText != null && !quotes(said, newText) ->
+                "The message \"$newText\" is not in your words, so I stopped."
+            else -> null
+        }
+        val who = newName ?: person
+        val what = newText ?: message
+        val acts = if (who != null || what != null) allowed + ScreenAct.TYPE else allowed
+        return ActionPermit(app, who, what, acts, problem)
     }
 
     /** The same permit for the full name the user chose. Nothing else is unlocked. */
@@ -136,7 +163,11 @@ class ActionPermit private constructor(
         fun matchPerson(wanted: String, names: List<String>): PersonMatch {
             val start = words(normalize(wanted))
             if (start.isEmpty()) return PersonMatch.NotFound
-            val found = names.distinct().filter { words(normalize(it)).take(start.size) == start }
+            var found = names.distinct().filter { words(normalize(it)).take(start.size) == start }
+            // Speech may be misheard, so close names count when none matches exactly.
+            if (found.isEmpty()) {
+                found = names.distinct().filter { isClose(start, words(normalize(it))) }
+            }
             return when (found.size) {
                 0 -> PersonMatch.NotFound
                 1 -> PersonMatch.One(found.first())
@@ -290,6 +321,52 @@ class ActionPermit private constructor(
             if (has(text, DELETE_WORDS)) acts += ScreenAct.DELETE
             if (has(text, SEND_WORDS)) acts += ScreenAct.SEND
             return acts
+        }
+
+        // Words of the request itself, which must not count as part of a name.
+        private val COMMAND_WORDS = setOf(
+            "open", "launch", "find", "search", "send", "message", "msg", "tell", "text", "and",
+            "then", "on", "in", "to", "a", "the", "say", "whatsapp", "telegram", "instagram",
+            "ko", "ki", "pe", "par", "bol", "bolo", "bhejo", "bhej", "do", "aur",
+        )
+        private val NUMBERS = mapOf(
+            "one" to "1", "two" to "2", "three" to "3", "four" to "4", "five" to "5",
+            "six" to "6", "seven" to "7", "eight" to "8", "nine" to "9", "ten" to "10",
+        )
+        private const val CLOSE_ENOUGH = 0.5
+
+        private fun wasSaid(name: String, said: List<String>): Boolean =
+            isClose(words(normalize(name)), said.filterNot { it in COMMAND_WORDS })
+
+        /** True when [wanted] is, on average, half or more like words in [others]. */
+        private fun isClose(wanted: List<String>, others: List<String>): Boolean {
+            val from = wanted.map { NUMBERS[it] ?: it }
+            val to = others.map { NUMBERS[it] ?: it }
+            if (from.isEmpty() || to.isEmpty()) return false
+            // "price 2" must never become "price 1".
+            if (from.any { word -> word.any(Char::isDigit) && word !in to }) return false
+            return from.map { word -> to.maxOf { similarity(word, it) } }.average() >= CLOSE_ENOUGH
+        }
+
+        /** 1.0 for the same word, lower for each letter that differs. */
+        private fun similarity(first: String, second: String): Double {
+            var previous = IntArray(second.length + 1) { it }
+            for (i in first.indices) {
+                val current = IntArray(second.length + 1)
+                current[0] = i + 1
+                for (j in second.indices) {
+                    val swap = if (first[i] == second[j]) 0 else 1
+                    current[j + 1] = minOf(current[j] + 1, previous[j + 1] + 1, previous[j] + swap)
+                }
+                previous = current
+            }
+            return 1.0 - previous[second.length].toDouble() / maxOf(first.length, second.length, 1)
+        }
+
+        private fun quotes(said: List<String>, text: String): Boolean {
+            val wanted = words(normalize(text))
+            if (wanted.isEmpty()) return false
+            return said.joinToString(" ", " ", " ").contains(wanted.joinToString(" ", " ", " "))
         }
 
         private fun isMoney(thing: String): Boolean {
