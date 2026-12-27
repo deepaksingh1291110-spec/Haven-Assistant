@@ -6,8 +6,9 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.haven.assistant.ai.llm.GgufEngine
+import com.haven.assistant.ai.llm.PromptTemplates
 import com.haven.assistant.ai.llm.ThinkingParser
-import com.haven.assistant.ai.llm.ToolFollowup
+import com.haven.assistant.ai.llm.ToolStep
 import com.haven.assistant.ai.stt.SttEngine
 import com.haven.assistant.chat.data.ChatSession
 import com.haven.assistant.chat.data.ChatStore
@@ -17,9 +18,12 @@ import com.haven.assistant.core.logging.CommandLog
 import com.haven.assistant.core.logging.ModelStats
 import com.haven.assistant.core.permissions.PermissionUtils
 import com.haven.assistant.tools.ToolEngine
+import com.haven.assistant.tools.model.Command
 import com.haven.assistant.tools.model.DraftReply
 import com.haven.assistant.tools.model.ToolResult
 import com.haven.assistant.tools.parser.ModelToolCallParser
+import com.haven.assistant.tools.safety.Place
+import com.haven.assistant.tools.safety.ToolPolicy
 import com.haven.assistant.voice.BackgroundVoiceListener
 import com.haven.assistant.voice.SystemStt
 import com.haven.assistant.voice.SystemTts
@@ -227,7 +231,22 @@ class ChatController(context: Context) {
         if (result.draftReply == null) save(chat, "assistant", result.answer)
     }
 
-    // Pass 1: the model answers, or asks for a tool with JSON.
+    /** One message while the model works on it, over one or more passes. */
+    private class ModelTurn(
+        val chat: Conversation,
+        val reply: ChatItem,
+        val userText: String,
+        val timedText: String,
+        val history: List<Pair<String, String>>,
+    ) {
+        val steps = mutableListOf<ToolStep>()
+        /** Names of the tools already run, for ToolPolicy. */
+        val used = mutableListOf<String>()
+        /** Calls already made, so none is run twice. */
+        val called = mutableSetOf<Command>()
+        var thinking = ""
+    }
+
     private fun replyWithModel(question: ChatItem, chat: Conversation) {
         val userText = question.text
         // Saved with the turn, so later prompts repeat it exactly. It is never shown.
@@ -241,111 +260,144 @@ class ChatController(context: Context) {
         items.add(reply)
         stopRequested = false
 
+        runPass(ModelTurn(chat, reply, userText, timedText, history))
+    }
+
+    // Each pass answers or asks for a tool. A tool's result starts the next pass.
+    private fun runPass(turn: ModelTurn) {
+        val reply = turn.reply
         generate(
-            userText = timedText,
-            history = history,
-            followup = null,
-            chat = chat,
+            userText = turn.timedText,
+            history = turn.history,
+            steps = turn.steps.toList(),
+            chat = turn.chat,
             reply = reply,
-            thinkingBefore = "",
+            thinkingBefore = turn.thinking,
         ) { output, stats, error ->
             val parsed = ThinkingParser.parse(output)
             val stopped = stopRequested || stats?.stopped == true
-            reply.thinking = parsed.thinking
-            if (error != null) {
-                reply.text = parsed.answer.ifEmpty { "GGUF error: $error" }
-                reply.meta = error
-                CommandLog.addGguf(app, userText, "generate", "error", stats)
-                return@generate
-            }
-
+            val first = turn.steps.isEmpty()
             val answer = parsed.answer.trim()
-            val tool = if (stopped || answer.isEmpty()) {
-                null
-            } else {
-                ToolEngine.executeModelJson(app, answer, userText)
-            }
-            val action = if (tool != null) "tool_exec" else "generate"
-            CommandLog.addGguf(app, userText, action, if (stopped) "stopped" else "ok", stats)
+            reply.thinking = joinThinking(turn.thinking, parsed.thinking)
 
-            if (tool != null && !tool.skipModelFollowup) {
-                followUp(question, timedText, reply, history, output, tool)
+            if (error != null) {
+                CommandLog.addGguf(app, turn.userText, "generate", "error", stats)
+                if (first) {
+                    reply.text = parsed.answer.ifEmpty { "GGUF error: $error" }
+                    reply.meta = error
+                } else {
+                    showLastResult(turn, error)
+                }
                 return@generate
             }
 
-            reply.text = tool?.answer ?: answer
-            reply.draft = tool?.draftReply
-            reply.meta = metaLine(stats, stopped)
-            if (stopped) {
-                if (reply.text.isEmpty()) reply.text = "(stopped)"
-                reply.canRetry = true
-            } else if (reply.text.isNotEmpty()) {
-                collapse(reply)
-                speak(reply.text)
-                saveTurn(chat, userText, timedText, reply.text, modelText = answer)
+            val command = if (stopped || answer.isEmpty()) null else ModelToolCallParser.parse(answer)
+            val action = when {
+                command != null -> "tool_exec"
+                first -> "generate"
+                else -> "tool_followup"
+            }
+            CommandLog.addGguf(app, turn.userText, action, if (stopped) "stopped" else "ok", stats)
+            val meta = metaLine(stats, stopped)
+
+            if (command != null) {
+                runTool(turn, command, output, answer, meta)
+            } else if (first) {
+                reply.text = answer
+                reply.meta = meta
+                if (stopped) {
+                    if (reply.text.isEmpty()) reply.text = "(stopped)"
+                    reply.canRetry = true
+                } else if (reply.text.isNotEmpty()) {
+                    finishReply(turn, answer, modelText = answer)
+                }
+            } else {
+                // Tools have already run, so a stopped answer shows the last result.
+                val summary = if (stopped) "" else answer.substringBefore("<ifm|tool_call").trim()
+                if (summary.isEmpty()) {
+                    showLastResult(turn, meta, speakIt = !stopped)
+                } else {
+                    reply.meta = meta
+                    finishReply(turn, summary, modelText = summary)
+                }
             }
         }
     }
 
-    // Pass 2: the model reads what the tool returned, and words the answer.
-    private fun followUp(
-        question: ChatItem,
-        timedText: String,
-        reply: ChatItem,
-        history: List<Pair<String, String>>,
-        firstOutput: String,
-        tool: ToolResult,
+    private fun runTool(
+        turn: ModelTurn,
+        command: Command,
+        output: String,
+        answer: String,
+        meta: String,
     ) {
-        val chat = reply.chat ?: return
-        val userText = question.text
-        val first = ThinkingParser.parse(firstOutput)
-        val call = tool.modelJson.ifEmpty { first.answer.trim() }
-        val thinkingBefore = listOf(first.thinking, "Tool call:\n```json\n$call\n```")
-            .filter { it.isNotBlank() }
-            .joinToString("\n\n")
+        val later = turn.steps.isNotEmpty()
+        // The last pass must answer, and a call is never run twice.
+        if (later && (turn.steps.size + 1 >= PromptTemplates.MAX_PASSES || command in turn.called)) {
+            showLastResult(turn, meta)
+            return
+        }
+        turn.thinking = joinThinking(turn.reply.thinking, "Tool call:\n```json\n$answer\n```")
 
-        reply.thinking = thinkingBefore
-        reply.text = ""
-        reply.meta = "Reading tool output..."
+        // After the first call, only what ToolPolicy offered may run.
+        if (later && command.action !in allowedTools(turn)) {
+            turn.called += command
+            nextPass(turn, output, "${command.action} is not allowed now.", ok = false)
+            return
+        }
 
-        generate(
-            userText = timedText,
-            history = history,
-            followup = ToolFollowup(pass1RawReply = firstOutput, toolOutput = tool.answer),
-            chat = chat,
-            reply = reply,
-            thinkingBefore = thinkingBefore,
-        ) { output, stats, error ->
-            val parsed = ThinkingParser.parse(output)
-            val stopped = stopRequested || stats?.stopped == true
-            reply.thinking = joinThinking(thinkingBefore, parsed.thinking)
-            // The tool has already run. A failed or stopped summary shows its own result,
-            // without Resend, so the same action cannot run twice.
-            val summary = if (stopped || error != null) "" else withoutToolCall(parsed.answer)
-            reply.text = summary.ifEmpty { tool.answer }
-            reply.meta = error ?: metaLine(stats, stopped)
-            collapse(reply)
-            if (!stopped) speak(reply.text)
-            saveTurn(chat, userText, timedText, reply.text, modelText = reply.text)
-            val outcome = when {
-                error != null -> "error"
-                stopped -> "stopped"
-                else -> "ok"
-            }
-            CommandLog.addGguf(app, userText, "tool_followup", outcome, stats)
+        val tool = ToolEngine.executeModelJson(app, answer, turn.userText)
+        if (tool == null) {
+            showLastResult(turn, meta)
+            return
+        }
+        turn.called += command
+        turn.used += command.action
+
+        if (tool.skipModelFollowup) {
+            turn.reply.draft = tool.draftReply
+            turn.reply.meta = meta
+            finishReply(turn, tool.answer, modelText = answer)
+        } else {
+            nextPass(turn, output, tool.answer, tool.ok)
         }
     }
 
-    /** After a tool has run, another call is not run and must not be shown as the answer. */
-    private fun withoutToolCall(answer: String): String {
-        val text = answer.substringBefore("<ifm|tool_call").trim()
-        return if (ModelToolCallParser.parse(text) != null) "" else text
+    private fun nextPass(turn: ModelTurn, output: String, result: String, ok: Boolean) {
+        turn.steps += ToolStep(output, result, ok, allowedTools(turn))
+        turn.reply.thinking = turn.thinking
+        turn.reply.text = ""
+        turn.reply.meta = "Reading tool output..."
+        runPass(turn)
+    }
+
+    private fun allowedTools(turn: ModelTurn): Set<String> =
+        ToolPolicy.allowed(app, Place.CHAT, turn.userText, turn.used)
+
+    /** Ends with what the last tool returned. There is no Resend, so no action runs twice. */
+    private fun showLastResult(turn: ModelTurn, meta: String, speakIt: Boolean = true) {
+        val result = turn.steps.lastOrNull()?.toolOutput.orEmpty()
+            .ifEmpty { "I could not finish this." }
+        turn.reply.meta = meta
+        finishReply(turn, result, modelText = result, speakIt = speakIt)
+    }
+
+    private fun finishReply(
+        turn: ModelTurn,
+        shown: String,
+        modelText: String,
+        speakIt: Boolean = true,
+    ) {
+        turn.reply.text = shown
+        collapse(turn.reply)
+        if (speakIt) speak(shown)
+        saveTurn(turn.chat, turn.userText, turn.timedText, shown, modelText)
     }
 
     private fun generate(
         userText: String,
         history: List<Pair<String, String>>,
-        followup: ToolFollowup?,
+        steps: List<ToolStep>,
         chat: Conversation,
         reply: ChatItem,
         thinkingBefore: String,
@@ -360,7 +412,7 @@ class ChatController(context: Context) {
             context = app,
             userText = userText,
             history = history,
-            toolFollowup = followup,
+            toolSteps = steps,
             onStatus = {
                 status = it
                 reply.meta = it

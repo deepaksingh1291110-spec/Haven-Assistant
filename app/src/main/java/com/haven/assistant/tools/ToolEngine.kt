@@ -5,6 +5,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Looper
@@ -18,6 +19,7 @@ import com.haven.assistant.core.config.AssistantPrefs
 import com.haven.assistant.core.logging.CommandLog
 import com.haven.assistant.core.permissions.PermissionUtils
 import com.haven.assistant.core.util.TimeFormatter
+import com.haven.assistant.messaging.HavenNotificationListener
 import com.haven.assistant.messaging.NotificationReplyClient
 import com.haven.assistant.tasks.data.Task
 import com.haven.assistant.tasks.data.TaskStore
@@ -33,9 +35,9 @@ import com.haven.assistant.tools.model.ToolResult
 import com.haven.assistant.tools.parser.ModelToolCallParser
 import com.haven.assistant.tools.parser.RulesRouter
 import com.haven.assistant.tools.safety.SafetyGate
-import org.json.JSONObject
 import java.util.Calendar
 import java.util.Locale
+import org.json.JSONObject
 
 /** Finds the command, checks it with [SafetyGate], then runs it. */
 object ToolEngine {
@@ -208,7 +210,9 @@ object ToolEngine {
         return result.copy(
             action = command.action,
             modelJson = ThinkingParser.strip(rawAnswer),
-            skipModelFollowup = result.skipModelFollowup || isMessage || result.draftReply != null,
+            // A failed message goes back to the model. A sent or drafted one ends the turn.
+            skipModelFollowup = result.skipModelFollowup || (isMessage && result.ok) ||
+                result.draftReply != null,
         )
     }
 
@@ -247,7 +251,6 @@ object ToolEngine {
                     "(${command.target})\n3. SafetyGate: $blocked",
                 answer = blocked,
                 action = command.action,
-                skipModelFollowup = true,
             )
         }
         val result = dispatch(context, command, tier)
@@ -326,8 +329,11 @@ object ToolEngine {
                 done(command, PersonalDataTools.addCalendarEvent(context, title, start, end))
             }
 
-            "get_messages" ->
-                done(command, true to NotificationReplyClient.formatRecentMessages(context, target))
+            "get_messages" -> {
+                val listener = ComponentName(context, HavenNotificationListener::class.java)
+                val access = PermissionUtils.hasNotificationListenerAccess(context, listener)
+                done(command, access to NotificationReplyClient.formatRecentMessages(context, target))
+            }
             "reply_message" -> reply(context, command)
             "send_sms" -> draftSms(command)
 
@@ -380,7 +386,7 @@ object ToolEngine {
 
         // Several people with this name: list them instead of choosing or sharing.
         NotificationReplyClient.whichPerson(command.target, app)?.let {
-            return done(command, false to it)
+            return done(command, false to it).copy(skipModelFollowup = true)
         }
 
         val labeled = withAiLabel(text)

@@ -79,7 +79,7 @@ object GgufEngine {
         userText: String,
         history: List<Pair<String, String>> = emptyList(),
         systemPromptOverride: String? = null,
-        toolFollowup: ToolFollowup? = null,
+        toolSteps: List<ToolStep> = emptyList(),
         onStatus: (String) -> Unit,
         onToken: (String) -> Unit,
         onComplete: (fullReply: String, stats: ModelStats?, error: String?) -> Unit,
@@ -94,7 +94,7 @@ object GgufEngine {
         worker.execute {
             val outcome = try {
                 generate(
-                    appContext, userText, history, systemPromptOverride, toolFollowup,
+                    appContext, userText, history, systemPromptOverride, toolSteps,
                     status = { text -> mainHandler.post { onStatus(text) } },
                     token = { text -> mainHandler.post { onToken(text) } },
                 )
@@ -112,7 +112,7 @@ object GgufEngine {
         userText: String,
         history: List<Pair<String, String>>,
         systemPromptOverride: String?,
-        toolFollowup: ToolFollowup?,
+        toolSteps: List<ToolStep>,
         status: (String) -> Unit,
         token: (String) -> Unit,
     ): Outcome {
@@ -129,7 +129,7 @@ object GgufEngine {
             history = history,
             userText = userText,
             reasoningThinking = settings.reasoningThinking,
-            toolFollowup = toolFollowup,
+            toolSteps = toolSteps,
         )
         // The part of the prompt that ends with the system prompt is what gets saved to disk.
         val system = (systemPromptOverride ?: settings.systemPrompt).trim()
