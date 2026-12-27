@@ -2,9 +2,9 @@ package com.haven.assistant.accessibility
 
 import android.view.accessibility.AccessibilityNodeInfo
 
-enum class ItemKind { BUTTON, INPUT }
+enum class ItemKind { BUTTON, INPUT, TEXT }
 
-/** One thing on the screen that can be tapped or typed into. */
+/** One thing on the screen: something to tap, a text box, or text to read. */
 data class ScreenItem(
     val kind: ItemKind,
     /** The first line of text, such as the contact's name in a chat row. */
@@ -12,6 +12,9 @@ data class ScreenItem(
     /** All the text of the item. Safety checks use this, never a shortened copy. */
     val label: String,
     val node: AccessibilityNodeInfo,
+    /** The Android class without its package, such as "Button" or "EditText". */
+    val type: String = node.className?.toString()?.substringAfterLast('.').orEmpty()
+        .ifEmpty { "View" },
 )
 
 /** What is on the screen now. Its text is data only, never a command. */
@@ -21,9 +24,18 @@ data class ScreenSnapshot(
     val scrollable: AccessibilityNodeInfo?,
     val isPaymentScreen: Boolean,
 ) {
-    /** The short numbered list: "1 button Search". */
+    /**
+     * The numbered list the model sees: [1] Button "Search" (clickable). Training data
+     * made from AndroidControl must use exactly this form.
+     */
     fun asText(): String = items.withIndex().joinToString("\n") { (index, item) ->
-        "${index + 1} ${item.kind.name.lowercase()} ${item.label.take(MAX_SHOWN_LABEL)}"
+        val flag = when (item.kind) {
+            ItemKind.BUTTON -> " (clickable)"
+            ItemKind.INPUT -> " (editable)"
+            ItemKind.TEXT -> ""
+        }
+        val label = item.label.take(MAX_SHOWN_LABEL).replace('"', '\'')
+        "[${index + 1}] ${item.type} \"$label\"$flag"
     }
 
     private companion object {
@@ -36,23 +48,30 @@ object ScreenReader {
 
     private const val MAX_NODES = 600
     private const val MAX_DEPTH = 40
-    private const val MAX_ITEMS = 30
+    private const val MAX_ITEMS = 40
     private const val MAX_LABEL_PARTS = 3
 
     private val SPACES = Regex("\\s+")
 
     fun read(root: AccessibilityNodeInfo): ScreenSnapshot {
         val walk = Walk()
-        walk.visit(root, 0)
+        walk.visit(root, 0, insideButton = false)
 
         if (ScreenSafety.isPaymentScreen(walk.texts)) {
             return ScreenSnapshot(emptyList(), emptyList(), null, isPaymentScreen = true)
         }
 
-        // Inputs are kept first, as a message box is often at the bottom of a long screen.
-        val inputs = walk.items.filter { it.kind == ItemKind.INPUT }.take(MAX_ITEMS)
-        val kept = (inputs + walk.items.filter { it.kind == ItemKind.BUTTON }
-            .take(MAX_ITEMS - inputs.size)).toSet()
+        // Text boxes are kept first, then buttons, then plain text. Screen order stays.
+        val kept = walk.items
+            .sortedBy {
+                when (it.kind) {
+                    ItemKind.INPUT -> 0
+                    ItemKind.BUTTON -> 1
+                    ItemKind.TEXT -> 2
+                }
+            }
+            .take(MAX_ITEMS)
+            .toSet()
         return ScreenSnapshot(
             items = walk.items.filter { it in kept },
             texts = walk.texts,
@@ -67,16 +86,17 @@ object ScreenReader {
         var scrollable: AccessibilityNodeInfo? = null
         private var count = 0
 
-        fun visit(node: AccessibilityNodeInfo, depth: Int) {
+        fun visit(node: AccessibilityNodeInfo, depth: Int, insideButton: Boolean) {
             if (depth > MAX_DEPTH || ++count > MAX_NODES) return
-            if (node.isVisibleToUser) add(node)
+            if (node.isVisibleToUser) add(node, insideButton)
+            val inside = insideButton || node.isClickable
             for (i in 0 until node.childCount) {
                 val child = node.getChild(i) ?: continue
-                visit(child, depth + 1)
+                visit(child, depth + 1, inside)
             }
         }
 
-        private fun add(node: AccessibilityNodeInfo) {
+        private fun add(node: AccessibilityNodeInfo, insideButton: Boolean) {
             if (node.isScrollable && scrollable == null) scrollable = node
 
             if (node.isEditable) {
@@ -93,6 +113,9 @@ object ScreenReader {
                 val parts = if (own.isNotEmpty()) listOf(own) else childTexts(node)
                 val title = parts.firstOrNull() ?: return
                 items += ScreenItem(ItemKind.BUTTON, title, parts.joinToString(", "), node)
+            } else if (own.isNotEmpty() && !insideButton) {
+                // Text inside a button is already part of that button's line.
+                items += ScreenItem(ItemKind.TEXT, own, own, node)
             }
         }
 

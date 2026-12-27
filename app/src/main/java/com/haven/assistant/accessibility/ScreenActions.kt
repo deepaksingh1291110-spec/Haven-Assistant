@@ -22,6 +22,25 @@ class ScreenActions(
 ) {
 
     fun tap(item: ScreenItem): ActResult {
+        refuseTouch(item)?.let { return it }
+        return if (item.node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            ActResult(true, "Tapped ${item.title.take(40)}.")
+        } else {
+            fail("Could not tap ${item.title.take(40)}.")
+        }
+    }
+
+    /** Checked like a tap. Buttons in the menu it opens are checked when tapped. */
+    fun longPress(item: ScreenItem): ActResult {
+        refuseTouch(item)?.let { return it }
+        return if (item.node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) {
+            ActResult(true, "Long pressed ${item.title.take(40)}.")
+        } else {
+            fail("Could not long press ${item.title.take(40)}.")
+        }
+    }
+
+    private fun refuseTouch(item: ScreenItem): ActResult? {
         blocked(item.node)?.let { return it }
         // A chat row of the asked person may hold any message text, so it is not judged by it.
         val isPersonRow = permit.isSamePerson(item.title)
@@ -32,12 +51,7 @@ class ScreenActions(
             }
         }
         if (!permit.allows(ScreenAct.TAP)) return fail(permit.refusal ?: "Tapping is not allowed.")
-
-        return if (item.node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-            ActResult(true, "Tapped ${item.title.take(40)}.")
-        } else {
-            fail("Could not tap ${item.title.take(40)}.")
-        }
+        return null
     }
 
     fun type(item: ScreenItem, text: String): ActResult {
@@ -81,6 +95,48 @@ class ScreenActions(
             ActResult(true, if (down) "Scrolled down." else "Scrolled up.")
         } else {
             fail("Cannot scroll further.")
+        }
+    }
+
+    /** "left" and "right" move sideways. "up" and "down" work like [scroll] above. */
+    fun scroll(snapshot: ScreenSnapshot, direction: String): ActResult {
+        when (direction) {
+            "up" -> return scroll(snapshot, down = false)
+            "down" -> return scroll(snapshot, down = true)
+            "left", "right" -> Unit
+            else -> return fail("Unknown scroll direction.")
+        }
+        val node = snapshot.scrollable ?: return fail("Nothing here can scroll.")
+        blocked(node)?.let { return it }
+        if (!permit.allows(ScreenAct.SCROLL)) return fail(permit.refusal ?: "Scrolling is not allowed.")
+
+        val sideways = if (direction == "right") {
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT
+        } else {
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT
+        }
+        // Some lists only know "forward" and "backward".
+        val fallback = if (direction == "right") {
+            AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+        } else {
+            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        }
+        return if (node.performAction(sideways.id) || node.performAction(fallback)) {
+            ActResult(true, "Scrolled $direction.")
+        } else {
+            fail("Cannot scroll further.")
+        }
+    }
+
+    /** Going Home needs the same permission as going back. */
+    fun home(): ActResult {
+        val root = service.rootInActiveWindow ?: return fail("I cannot see the screen.")
+        blocked(root)?.let { return it }
+        if (!permit.allows(ScreenAct.BACK)) return fail(permit.refusal ?: "Going Home is not allowed.")
+        return if (service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)) {
+            ActResult(true, "Went to the Home screen.")
+        } else {
+            fail("Could not go Home.")
         }
     }
 
