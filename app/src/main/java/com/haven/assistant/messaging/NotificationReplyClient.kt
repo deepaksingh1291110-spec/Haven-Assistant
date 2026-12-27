@@ -29,6 +29,8 @@ object NotificationReplyClient {
     private const val SHOWN = 6
 
     private var appContext: Context? = null
+    /** Names listed by the last "which one?" question. */
+    private var offered: Set<String> = emptySet()
     private val messages = ArrayDeque<CapturedMessage>()
     private val seen = LinkedHashSet<String>()
     private val lastUntimed = LinkedHashMap<String, Long>()
@@ -80,6 +82,35 @@ object NotificationReplyClient {
             val time = TimeFormatter.formatWhen(context, it.timestamp)
             "[${it.appLabel} • $time] ${it.sender}: ${it.text}"
         }
+    }
+
+    /**
+     * Returns a question listing the names when [name] fits several people, or null when
+     * there is no doubt. Asking again with a listed full name is taken as the choice,
+     * so "Rahul" can be picked over "Rahul Sharma".
+     */
+    @Synchronized
+    fun whichPerson(name: String, app: String): String? {
+        val query = name.trim().lowercase(Locale.ROOT)
+        if (query.isEmpty()) return null
+
+        val people = messages
+            .filter {
+                it.replyAction != null && (app.isEmpty() || it.appKey == app || it.appLabel == app)
+            }
+            .map { it.sender }
+            .filter { " ${it.lowercase(Locale.ROOT)}".contains(" $query") }
+            .distinctBy { it.lowercase(Locale.ROOT) }
+        if (people.size < 2) return null
+
+        if (query in offered) {
+            offered = emptySet()
+            return null
+        }
+        offered = people.map { it.lowercase(Locale.ROOT) }.toSet()
+        val list = people.mapIndexed { index, person -> "${index + 1}. $person" }
+        return "I found ${people.size} people:\n${list.joinToString("\n")}\n" +
+            "Say it again with the full name."
     }
 
     /**

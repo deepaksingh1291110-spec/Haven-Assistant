@@ -2,11 +2,15 @@ package com.haven.assistant.accessibility
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
+import android.graphics.PixelFormat
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.Gravity
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.widget.Button
 
 /**
  * Runs short screen commands such as "open WhatsApp and tap Search". It does nothing
@@ -41,6 +45,7 @@ class HavenAccessibilityService : AccessibilityService() {
     private var running: Job? = null
     private var choice: Choice? = null
     private var agent: ScreenAgent? = null
+    private var stopButton: Button? = null
 
     override fun onServiceConnected() {
         instance = this
@@ -67,6 +72,7 @@ class HavenAccessibilityService : AccessibilityService() {
         if (steps.size > MAX_STEPS) return onDone("That is too many steps at once.")
         val job = Job(permit, allowedApps, ArrayDeque(steps), onDone)
         running = job
+        showStop()
         next(job)
     }
 
@@ -87,9 +93,11 @@ class HavenAccessibilityService : AccessibilityService() {
         choice = null
         val next = ScreenAgent(this, task, allowedApps, appName, personName, message) { text ->
             agent = null
+            hideStop()
             onDone(text)
         }
         agent = next
+        showStop()
         next.start()
     }
 
@@ -105,6 +113,7 @@ class HavenAccessibilityService : AccessibilityService() {
         val job = waiting.job
         job.onDone = onDone
         running = job
+        showStop()
         job.steps.addFirst(Step.Tap(name))
         // Haven is in front now, so the other app is brought back first.
         val app = job.app
@@ -117,6 +126,39 @@ class HavenAccessibilityService : AccessibilityService() {
         handler.removeCallbacksAndMessages(null)
         choice = null
         running?.let { finish(it, "Stopped.") }
+    }
+
+    /** A button over other apps, shown only while Haven is working on the screen. */
+    private fun showStop() {
+        if (stopButton != null) return
+        val button = Button(this).apply {
+            text = "Stop Haven"
+            setOnClickListener { stop() }
+        }
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            // It never takes focus, so the app underneath stays the active window.
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT,
+        ).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL }
+        try {
+            getSystemService(WindowManager::class.java).addView(button, params)
+            stopButton = button
+        } catch (_: RuntimeException) {
+            // The command still runs, with the step limit, if the button cannot be shown.
+        }
+    }
+
+    private fun hideStop() {
+        val button = stopButton ?: return
+        stopButton = null
+        try {
+            getSystemService(WindowManager::class.java).removeView(button)
+        } catch (_: RuntimeException) {
+            // It was already removed with the service.
+        }
     }
 
     private fun next(job: Job) {
@@ -235,6 +277,7 @@ class HavenAccessibilityService : AccessibilityService() {
     private fun finish(job: Job, problem: String?) {
         if (running !== job) return
         running = null
+        hideStop()
         val text = (job.done + listOfNotNull(problem)).joinToString("\n")
         job.done.clear()
         job.onDone(text.ifEmpty { "Done." })

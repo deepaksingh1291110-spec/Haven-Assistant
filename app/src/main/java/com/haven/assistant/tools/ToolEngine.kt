@@ -378,6 +378,11 @@ object ToolEngine {
         val app = command.params["app"].orEmpty().trim().lowercase(Locale.ROOT)
         if (text.isEmpty()) return done(command, false to "What should I say to ${command.target}?")
 
+        // Several people with this name: list them instead of choosing or sharing.
+        NotificationReplyClient.whichPerson(command.target, app)?.let {
+            return done(command, false to it)
+        }
+
         val labeled = withAiLabel(text)
         val match = NotificationReplyClient.findReplyTarget(command.target, app)
             ?: return share(context, command, app, labeled)
