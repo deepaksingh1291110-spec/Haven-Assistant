@@ -28,4 +28,6 @@ data class ToolResult(
     val action: String = "",
     val modelJson: String = "",
     val skipModelFollowup: Boolean = false,
+    /** The model gets this result but may only answer, not call another tool. */
+    val finalAnswer: Boolean = false,
 )

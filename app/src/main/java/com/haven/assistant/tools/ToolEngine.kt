@@ -206,13 +206,11 @@ object ToolEngine {
                 .copy(modelJson = ThinkingParser.strip(rawAnswer))
         }
         val result = execute(context, command, userInput, tier)
-        val isMessage = command.action == "reply_message" || command.action == "send_sms"
         return result.copy(
             action = command.action,
             modelJson = ThinkingParser.strip(rawAnswer),
-            // A failed message goes back to the model. A sent or drafted one ends the turn.
-            skipModelFollowup = result.skipModelFollowup || (isMessage && result.ok) ||
-                result.draftReply != null,
+            // A draft waits for the user. The model hears the outcome after Send or Cancel.
+            skipModelFollowup = result.skipModelFollowup || result.draftReply != null,
         )
     }
 
@@ -386,12 +384,13 @@ object ToolEngine {
 
         // Several people with this name: list them instead of choosing or sharing.
         NotificationReplyClient.whichPerson(command.target, app)?.let {
-            return done(command, false to it).copy(skipModelFollowup = true)
+            return done(command, false to it).copy(finalAnswer = true)
         }
 
         val labeled = withAiLabel(text)
         val match = NotificationReplyClient.findReplyTarget(command.target, app)
-            ?: return share(context, command, app, labeled)
+            // Only one app is opened, so the model may only answer after this.
+            ?: return share(context, command, app, labeled).copy(finalAnswer = true)
 
         // The model may misread a request, so you approve what it writes before it is sent.
         if (command.layer == "gguf") {

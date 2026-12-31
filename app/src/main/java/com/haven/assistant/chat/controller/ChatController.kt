@@ -50,6 +50,9 @@ class ChatItem(val isUser: Boolean, text: String = "", thinking: String = "") {
     internal var chat: Conversation? = null
     internal var question: ChatItem? = null
     internal var userToggled = false
+
+    /** Gives the model the outcome of a draft after Send or Cancel. */
+    internal var followUp: ((result: String, ok: Boolean) -> Unit)? = null
 }
 
 /** Which saved chat a message belongs to, even after the user opens another one. */
@@ -207,19 +210,33 @@ class ChatController(context: Context) {
         // Cleared first, so a double tap cannot send twice.
         item.draft = null
         val result = ToolEngine.executeConfirmedReply(app, draft)
-        item.text = result.answer
-        speak(result.answer)
-        save(chat, "assistant", result.answer)
+        finishDraft(item, chat, result.answer, result.ok)
     }
 
     fun cancelDraft(item: ChatItem) {
         val draft = item.draft ?: return
         item.draft = null
-        item.text = if (draft.app in ToolEngine.CHANGE_KINDS) {
+        val text = if (draft.app in ToolEngine.CHANGE_KINDS) {
             "Cancelled. \"${draft.sender}\" was not changed."
         } else {
             "Draft reply to ${draft.sender} cancelled."
         }
+        val chat = item.chat
+        if (chat == null) item.text = text else finishDraft(item, chat, text, ok = false)
+    }
+
+    // The action is already done or cancelled here, so nothing can run twice.
+    private fun finishDraft(item: ChatItem, chat: Conversation, result: String, ok: Boolean) {
+        val followUp = item.followUp
+        item.followUp = null
+        item.text = result
+        if (followUp != null && !GgufEngine.isGenerating()) {
+            followUp(result, ok)
+            return
+        }
+        speak(result)
+        val source = if (followUp != null) ChatStore.SOURCE_MODEL else ChatStore.SOURCE_RULES
+        save(chat, "assistant", result, source)
     }
 
     private fun replyWithRules(text: String, chat: Conversation) {
@@ -245,6 +262,12 @@ class ChatController(context: Context) {
         /** Calls already made, so none is run twice. */
         val called = mutableSetOf<Command>()
         var thinking = ""
+        /** Set when the model may only answer. */
+        var answerOnly = false
+        /** The app's own result, kept above the model's words so it cannot be misreported. */
+        var realResult: String? = null
+        /** True once the question and a draft preview are in the history. */
+        var draftSaved = false
     }
 
     private fun replyWithModel(question: ChatItem, chat: Conversation) {
@@ -300,7 +323,9 @@ class ChatController(context: Context) {
             CommandLog.addGguf(app, turn.userText, action, if (stopped) "stopped" else "ok", stats)
             val meta = metaLine(stats, stopped)
 
-            if (command != null) {
+            if (command != null && turn.answerOnly) {
+                showLastResult(turn, meta)
+            } else if (command != null) {
                 runTool(turn, command, output, answer, meta)
             } else if (first) {
                 reply.text = answer
@@ -318,7 +343,8 @@ class ChatController(context: Context) {
                     showLastResult(turn, meta, speakIt = !stopped)
                 } else {
                     reply.meta = meta
-                    finishReply(turn, summary, modelText = summary)
+                    val shown = listOfNotNull(turn.realResult, summary).joinToString("\n\n")
+                    finishReply(turn, shown, modelText = shown)
                 }
             }
         }
@@ -357,14 +383,31 @@ class ChatController(context: Context) {
         if (tool.skipModelFollowup) {
             turn.reply.draft = tool.draftReply
             turn.reply.meta = meta
+            if (tool.draftReply != null) {
+                turn.reply.followUp = { result, ok -> reportDraft(turn, output, result, ok) }
+            }
             finishReply(turn, tool.answer, modelText = answer)
         } else {
+            if (tool.finalAnswer) {
+                turn.answerOnly = true
+                turn.realResult = tool.answer
+            }
             nextPass(turn, output, tool.answer, tool.ok)
         }
     }
 
+    /** One more pass, so the model can tell the user what happened to the draft. */
+    private fun reportDraft(turn: ModelTurn, output: String, result: String, ok: Boolean) {
+        turn.draftSaved = true
+        turn.answerOnly = true
+        turn.realResult = result
+        stopRequested = false
+        nextPass(turn, output, result, ok)
+    }
+
     private fun nextPass(turn: ModelTurn, output: String, result: String, ok: Boolean) {
-        turn.steps += ToolStep(output, result, ok, allowedTools(turn))
+        val tools = if (turn.answerOnly) emptySet() else allowedTools(turn)
+        turn.steps += ToolStep(output, result, ok, tools)
         turn.reply.thinking = turn.thinking
         turn.reply.text = ""
         turn.reply.meta = "Reading tool output..."
@@ -391,7 +434,11 @@ class ChatController(context: Context) {
         turn.reply.text = shown
         collapse(turn.reply)
         if (speakIt) speak(shown)
-        saveTurn(turn.chat, turn.userText, turn.timedText, shown, modelText)
+        if (turn.draftSaved) {
+            save(turn.chat, "assistant", shown, ChatStore.SOURCE_MODEL, modelText)
+        } else {
+            saveTurn(turn.chat, turn.userText, turn.timedText, shown, modelText)
+        }
     }
 
     private fun generate(

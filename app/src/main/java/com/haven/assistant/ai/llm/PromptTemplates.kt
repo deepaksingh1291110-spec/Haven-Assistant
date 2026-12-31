@@ -23,7 +23,7 @@ data class BuiltPrompt(
 object PromptTemplates {
 
     /** How many times the model may run for one message. The last run must answer. */
-    const val MAX_PASSES = 5
+    const val MAX_PASSES = 6
 
     private enum class Role { SYSTEM, USER, ASSISTANT, TOOL }
 
@@ -164,10 +164,11 @@ object PromptTemplates {
         val status = if (step.ok && output.isNotEmpty()) "ok" else "failed"
         // The status and tools come first, so text in the output cannot pose as them.
         val tools = ToolPolicy.line(if (last) emptySet() else step.tools)
+        val noMoreTools = last || step.tools.isEmpty()
         val result = "status: $status\n$tools\n" + output.ifEmpty {
             "The tool returned nothing. There is no saved data for this request."
         }
-        val next = if (last) {
+        val next = if (noMoreTools) {
             "No more tool calls are allowed. Answer the user now."
         } else {
             "Check the status. If you need another tool, call one from the tools line. " +
