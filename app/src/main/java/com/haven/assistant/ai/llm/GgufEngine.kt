@@ -80,6 +80,8 @@ object GgufEngine {
         history: List<Pair<String, String>> = emptyList(),
         systemPromptOverride: String? = null,
         toolSteps: List<ToolStep> = emptyList(),
+        includeTools: Boolean = true,
+        timeContext: String = "",
         onStatus: (String) -> Unit,
         onToken: (String) -> Unit,
         onComplete: (fullReply: String, stats: ModelStats?, error: String?) -> Unit,
@@ -95,6 +97,7 @@ object GgufEngine {
             val outcome = try {
                 generate(
                     appContext, userText, history, systemPromptOverride, toolSteps,
+                    includeTools, timeContext,
                     status = { text -> mainHandler.post { onStatus(text) } },
                     token = { text -> mainHandler.post { onToken(text) } },
                 )
@@ -113,6 +116,8 @@ object GgufEngine {
         history: List<Pair<String, String>>,
         systemPromptOverride: String?,
         toolSteps: List<ToolStep>,
+        includeTools: Boolean,
+        timeContext: String,
         status: (String) -> Unit,
         token: (String) -> Unit,
     ): Outcome {
@@ -123,18 +128,23 @@ object GgufEngine {
         if (stopRequested.get()) return Outcome("", null, null)
 
         val modelName = loadedFile?.name.orEmpty()
+        val system = (systemPromptOverride ?: settings.systemPrompt).trim()
         val prompt = PromptTemplates.build(
             modelName = modelName,
-            systemPrompt = (systemPromptOverride ?: settings.systemPrompt).trim(),
+            systemPrompt = system,
             history = history,
             userText = userText,
             reasoningThinking = settings.reasoningThinking,
             toolSteps = toolSteps,
+            includeTools = includeTools,
+            timeContext = timeContext,
         )
-        // The part of the prompt that ends with the system prompt is what gets saved to disk.
-        val system = (systemPromptOverride ?: settings.systemPrompt).trim()
-        val start = if (system.isEmpty()) -1 else prompt.text.indexOf(system)
-        val kvPrefix = if (start < 0) "" else prompt.text.substring(0, start + system.length)
+
+        // Use PromptTemplates' exact static prefix (before live clock) so disk KV cache stays valid.
+        val kvPrefix = prompt.kvPrefix.ifEmpty {
+            val start = if (system.isEmpty()) -1 else prompt.text.indexOf(system)
+            if (start < 0) "" else prompt.text.substring(0, start + system.length)
+        }
         val kvFile = if (kvPrefix.isEmpty()) "" else kvCacheFile(context, settings, kvPrefix)
 
         val userStops = settings.stopSequence.split(",", "\n")
@@ -213,7 +223,7 @@ object GgufEngine {
         )
     }
 
-    /** A new name whenever the model, its file, the context size or the prompt changes. */
+    /** A new name whenever the model, its file, the context size or the static prefix changes. */
     private fun kvCacheFile(context: Context, settings: AppSettings, prefix: String): String {
         val model = loadedFile ?: return ""
         val key = "${model.name}|${model.length()}|${model.lastModified()}|" +
@@ -222,7 +232,7 @@ object GgufEngine {
             .joinToString("") { "%02x".format(it) }
         val folder = File(context.cacheDir, "kv").apply { mkdirs() }
         val file = File(folder, "$hash.bin")
-        // Keep only a few, so old prompts do not fill the phone.
+        // Keep a few cache files (Chat + Auto-Reply + recent prompt changes).
         folder.listFiles().orEmpty()
             .filter { it != file }
             .sortedByDescending { it.lastModified() }

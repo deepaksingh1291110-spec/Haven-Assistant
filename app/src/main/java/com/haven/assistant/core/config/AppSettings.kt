@@ -16,8 +16,8 @@ class AppSettings(context: Context) {
 
     // Compute
     var threads by int("threads", 3, 1..6)
-    var contextTokens by int("context_tokens", 8192, 512..8192)
-    var maxReplyLength by int("max_reply_len", 2048, 32..2048)
+    var contextTokens by int("context_tokens", 16384, 512..16384)
+    var maxReplyLength by int("max_reply_len", 2048, 32..4096)
     var reasoningThinking by boolean("reasoning_thinking", true)
 
     // Sampling (stored as text)
@@ -94,7 +94,7 @@ class AppSettings(context: Context) {
         const val DEFAULT_STOP_SEQUENCE = "<|endoftext|>"
         const val DEFAULT_SYSTEM_PROMPT =
             "You are Haven, a helpful assistant running on a mobile device.\n" +
-                "- For normal conversation or questions, reply in short, plain text.\n" +
-                "- Only output a JSON action object when the user asks to control a device feature or check messages."
+                "- For normal conversation or questions, reply concisely in plain text.\n" +
+                "- Use the provided tools when the user asks to control a device feature or check phone data."
     }
 }

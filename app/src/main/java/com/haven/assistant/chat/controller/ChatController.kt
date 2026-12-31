@@ -253,7 +253,7 @@ class ChatController(context: Context) {
         val chat: Conversation,
         val reply: ChatItem,
         val userText: String,
-        val timedText: String,
+        val timeContext: String,
         val history: List<Pair<String, String>>,
     ) {
         val steps = mutableListOf<ToolStep>()
@@ -272,8 +272,7 @@ class ChatController(context: Context) {
 
     private fun replyWithModel(question: ChatItem, chat: Conversation) {
         val userText = question.text
-        // Saved with the turn, so later prompts repeat it exactly. It is never shown.
-        val timedText = withTime(userText)
+        val timeContext = currentTimeLine()
         val history = ChatStore.getModelHistory(app, chat.isAssistant, chat.sessionId)
         val reply = ChatItem(isUser = false)
         reply.chat = chat
@@ -283,14 +282,15 @@ class ChatController(context: Context) {
         items.add(reply)
         stopRequested = false
 
-        runPass(ModelTurn(chat, reply, userText, timedText, history))
+        runPass(ModelTurn(chat, reply, userText, timeContext, history))
     }
 
     // Each pass answers or asks for a tool. A tool's result starts the next pass.
     private fun runPass(turn: ModelTurn) {
         val reply = turn.reply
         generate(
-            userText = turn.timedText,
+            userText = turn.userText,
+            timeContext = turn.timeContext,
             history = turn.history,
             steps = turn.steps.toList(),
             chat = turn.chat,
@@ -314,19 +314,19 @@ class ChatController(context: Context) {
                 return@generate
             }
 
-            val command = if (stopped || answer.isEmpty()) null else ModelToolCallParser.parse(answer)
+            val commands = if (stopped || answer.isEmpty()) emptyList() else ModelToolCallParser.parseAll(answer)
             val action = when {
-                command != null -> "tool_exec"
+                commands.isNotEmpty() -> "tool_exec"
                 first -> "generate"
                 else -> "tool_followup"
             }
             CommandLog.addGguf(app, turn.userText, action, if (stopped) "stopped" else "ok", stats)
             val meta = metaLine(stats, stopped)
 
-            if (command != null && turn.answerOnly) {
+            if (commands.isNotEmpty() && turn.answerOnly) {
                 showLastResult(turn, meta)
-            } else if (command != null) {
-                runTool(turn, command, output, answer, meta)
+            } else if (commands.isNotEmpty()) {
+                runTools(turn, commands, output, answer, meta)
             } else if (first) {
                 reply.text = answer
                 reply.meta = meta
@@ -334,7 +334,8 @@ class ChatController(context: Context) {
                     if (reply.text.isEmpty()) reply.text = "(stopped)"
                     reply.canRetry = true
                 } else if (reply.text.isNotEmpty()) {
-                    finishReply(turn, answer, modelText = answer)
+                    // Save full output (including <ifm|think>) so K2 history keeps reasoning.
+                    finishReply(turn, answer, modelText = output)
                 }
             } else {
                 // Tools have already run, so a stopped answer shows the last result.
@@ -344,57 +345,72 @@ class ChatController(context: Context) {
                 } else {
                     reply.meta = meta
                     val shown = listOfNotNull(turn.realResult, summary).joinToString("\n\n")
-                    finishReply(turn, shown, modelText = shown)
+                    finishReply(turn, shown, modelText = output)
                 }
             }
         }
     }
 
-    private fun runTool(
+    private fun runTools(
         turn: ModelTurn,
-        command: Command,
+        commands: List<Command>,
         output: String,
         answer: String,
         meta: String,
     ) {
         val later = turn.steps.isNotEmpty()
-        // The last pass must answer, and a call is never run twice.
-        if (later && (turn.steps.size + 1 >= PromptTemplates.MAX_PASSES || command in turn.called)) {
+        if (later && turn.steps.size + 1 >= PromptTemplates.MAX_PASSES) {
             showLastResult(turn, meta)
             return
         }
-        turn.thinking = joinThinking(turn.reply.thinking, "Tool call:\n```json\n$answer\n```")
+        turn.thinking = joinThinking(turn.reply.thinking, "Tool call:\n```\n$answer\n```")
 
-        // After the first call, only what ToolPolicy offered may run.
-        if (later && command.action !in allowedTools(turn)) {
-            turn.called += command
-            nextPass(turn, output, "${command.action} is not allowed now.", ok = false)
-            return
-        }
+        val results = mutableListOf<String>()
+        var anyOk = false
 
-        val tool = ToolEngine.executeModelJson(app, answer, turn.userText)
-        if (tool == null) {
-            showLastResult(turn, meta)
-            return
-        }
-        turn.called += command
-        turn.used += command.action
-
-        if (tool.skipModelFollowup) {
-            turn.reply.draft = tool.draftReply
-            turn.reply.meta = meta
-            if (tool.draftReply != null) {
-                turn.reply.followUp = { result, ok -> reportDraft(turn, output, result, ok) }
+        for (command in commands) {
+            if (later && command in turn.called) continue
+            val isLater = turn.steps.isNotEmpty() || turn.used.isNotEmpty()
+            if (isLater && command.action !in allowedTools(turn)) {
+                turn.called += command
+                results += "${command.action} is not allowed now."
+                continue
             }
-            finishReply(turn, tool.answer, modelText = answer)
-        } else {
+
+            val tool = ToolEngine.executeModelJson(app, commandToJson(command), turn.userText)
+                ?: continue
+            turn.called += command
+            turn.used += command.action
+            if (tool.ok) anyOk = true
+
+            if (tool.skipModelFollowup) {
+                turn.reply.draft = tool.draftReply
+                turn.reply.meta = meta
+                if (tool.draftReply != null) {
+                    turn.reply.followUp = { result, ok -> reportDraft(turn, output, result, ok) }
+                }
+                finishReply(turn, tool.answer, modelText = output)
+                return
+            }
             if (tool.finalAnswer) {
                 turn.answerOnly = true
                 turn.realResult = tool.answer
             }
-            nextPass(turn, output, tool.answer, tool.ok)
+            results += tool.answer
         }
+
+        if (results.isEmpty()) {
+            showLastResult(turn, meta)
+            return
+        }
+        nextPass(turn, output, results.joinToString("\n\n"), anyOk)
     }
+
+    private fun commandToJson(command: Command): String = org.json.JSONObject()
+        .put("action", command.action)
+        .put("target", command.target)
+        .put("params", org.json.JSONObject(command.params))
+        .toString()
 
     /** One more pass, so the model can tell the user what happened to the draft. */
     private fun reportDraft(turn: ModelTurn, output: String, result: String, ok: Boolean) {
@@ -437,12 +453,13 @@ class ChatController(context: Context) {
         if (turn.draftSaved) {
             save(turn.chat, "assistant", shown, ChatStore.SOURCE_MODEL, modelText)
         } else {
-            saveTurn(turn.chat, turn.userText, turn.timedText, shown, modelText)
+            saveTurn(turn.chat, turn.userText, turn.userText, shown, modelText)
         }
     }
 
     private fun generate(
         userText: String,
+        timeContext: String,
         history: List<Pair<String, String>>,
         steps: List<ToolStep>,
         chat: Conversation,
@@ -460,6 +477,8 @@ class ChatController(context: Context) {
             userText = userText,
             history = history,
             toolSteps = steps,
+            includeTools = true,
+            timeContext = timeContext,
             onStatus = {
                 status = it
                 reply.meta = it
@@ -488,10 +507,10 @@ class ChatController(context: Context) {
         )
     }
 
-    private fun withTime(text: String): String {
+    private fun currentTimeLine(): String {
         // English, so the model reads it the same way on every phone language.
         val now = SimpleDateFormat("EEE, d MMM yyyy, h:mm a", Locale.US).format(Date())
-        return "[Current time: $now]\n$text"
+        return "[Current time: $now]"
     }
 
     private fun joinThinking(before: String, after: String): String =

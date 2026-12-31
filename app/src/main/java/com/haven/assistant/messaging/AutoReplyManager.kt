@@ -216,6 +216,7 @@ object AutoReplyManager {
                 AutoReplyHistoryStore.load(context, message.appKey, message.sender)
             },
             systemPromptOverride = SYSTEM_PROMPT,
+            includeTools = false,
             onStatus = { AutoReplyNotifier.show(context, it, info, true) },
             onToken = {},
             onComplete = { output, stats, error ->

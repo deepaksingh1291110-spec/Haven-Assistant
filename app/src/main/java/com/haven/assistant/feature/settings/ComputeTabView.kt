@@ -25,11 +25,15 @@ import com.haven.assistant.ui.theme.SelectPill
 import com.haven.assistant.ui.theme.SwitchRow
 import kotlin.math.roundToInt
 
-// The largest the engine accepts is 8K.
-private val contextChoices = listOf("2K" to 2048, "4K" to 4096, "8K" to 8192)
+private val contextChoices = listOf(
+    "2K" to 2048,
+    "4K" to 4096,
+    "8K" to 8192,
+    "16K" to 16384,
+)
 
 private const val REPLY_STEP = 32
-private const val MAX_REPLY = 2048
+private const val MAX_REPLY = 4096
 
 /** Model and sampling settings. The screen around it does the scrolling. */
 @Composable
