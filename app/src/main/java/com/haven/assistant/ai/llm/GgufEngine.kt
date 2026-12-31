@@ -103,11 +103,9 @@ object GgufEngine {
                 // Stop before the empty trailing user turn so the warmed prefix matches the next message.
                 val prefillText = when {
                     PromptTemplates.isK2Horizon(modelName) ->
-                        prompt.text.substringBeforeLast("<|ifm|im_start|>user
-")
+                        prompt.text.substringBeforeLast("<|ifm|im_start|>user\n")
                     else ->
-                        prompt.text.substringBeforeLast("<|im_start|>user
-")
+                        prompt.text.substringBeforeLast("<|im_start|>user\n")
                 }
                 if (prefillText.isEmpty() || stopRequested.get()) return@execute
                 val kvPrefix = prompt.kvPrefix
