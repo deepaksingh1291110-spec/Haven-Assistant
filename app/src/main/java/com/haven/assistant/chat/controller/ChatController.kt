@@ -248,6 +248,13 @@ class ChatController(context: Context) {
         if (result.draftReply == null) save(chat, "assistant", result.answer)
     }
 
+    // Keeps history append-only during rapid chats (30 -> 32 -> 40+) until idle prewarm resets to 30.
+    private var anchoredChatKey: String? = null
+    private var anchoredHistoryCount = 0
+
+    private fun chatKey(chat: Conversation): String =
+        if (chat.isAssistant) "assistant" else "session:${chat.sessionId.orEmpty()}"
+
     /** One message while the model works on it, over one or more passes. */
     private class ModelTurn(
         val chat: Conversation,
@@ -271,9 +278,19 @@ class ChatController(context: Context) {
     }
 
     private fun replyWithModel(question: ChatItem, chat: Conversation) {
+        GgufEngine.cancelPrewarm()
         val userText = question.text
         val timeContext = currentTimeLine()
-        val history = ChatStore.getModelHistory(app, chat.isAssistant, chat.sessionId)
+        val key = chatKey(chat)
+        val limit = if (anchoredChatKey == key && anchoredHistoryCount > 0) {
+            // Grow past 30 while chatting rapidly so the KV cache stays append-only.
+            anchoredHistoryCount + 2
+        } else {
+            ChatStore.DEFAULT_MODEL_HISTORY_LIMIT
+        }
+        val history = ChatStore.getModelHistory(app, chat.isAssistant, chat.sessionId, limit)
+        anchoredChatKey = key
+        anchoredHistoryCount = history.size
         val reply = ChatItem(isUser = false)
         reply.chat = chat
         reply.question = question
@@ -455,6 +472,16 @@ class ChatController(context: Context) {
         } else {
             saveTurn(turn.chat, turn.userText, turn.userText, shown, modelText)
         }
+        // Reset anchor to the latest 30 messages and prewarm KV cache while the user reads.
+        val latest = ChatStore.getModelHistory(app, turn.chat.isAssistant, turn.chat.sessionId)
+        anchoredChatKey = chatKey(turn.chat)
+        anchoredHistoryCount = latest.size
+        GgufEngine.prewarmAsync(
+            context = app,
+            history = latest,
+            includeTools = true,
+            timeContext = currentTimeLine(),
+        )
     }
 
     private fun generate(
@@ -559,6 +586,8 @@ class ChatController(context: Context) {
             .lowercase(Locale.ROOT) == "delete all the history of this chat"
 
     private fun deleteCurrentChat() {
+        anchoredChatKey = null
+        anchoredHistoryCount = 0
         current.erased = true
         running?.let { if (it.isSameAs(current)) it.erased = true }
         items.clear()

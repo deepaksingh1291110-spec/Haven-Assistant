@@ -26,6 +26,7 @@ object GgufEngine {
     private val worker = Executors.newSingleThreadExecutor { task -> Thread(task, "haven-gguf") }
     private val generating = AtomicBoolean(false)
     private val stopRequested = AtomicBoolean(false)
+    private val prewarming = AtomicBoolean(false)
 
     @Volatile private var loadedFile: File? = null
     @Volatile private var loadedContextTokens = 0
@@ -55,9 +56,69 @@ object GgufEngine {
     }
 
     fun stop() {
-        if (!generating.get()) return
+        if (!generating.get() && !prewarming.get()) return
         stopRequested.set(true)
         if (GgufNative.isAvailable) GgufNative.nativeStop()
+    }
+
+    /** Stops an idle-time KV cache prewarm immediately so a real user Send never waits. */
+    fun cancelPrewarm() {
+        if (!prewarming.get()) return
+        stopRequested.set(true)
+        if (GgufNative.isAvailable) GgufNative.nativeStop()
+    }
+
+    /**
+     * Prewarms System + tools + [history] into RAM KV cache while the user is reading.
+     * Safe to call after a reply finishes; does nothing if the model is unloaded or busy.
+     */
+    fun prewarmAsync(
+        context: Context,
+        history: List<Pair<String, String>>,
+        systemPromptOverride: String? = null,
+        includeTools: Boolean = true,
+        timeContext: String = "",
+    ) {
+        if (!GgufNative.isAvailable || !GgufNative.nativeIsLoaded()) return
+        if (generating.get() || !prewarming.compareAndSet(false, true)) return
+        stopRequested.set(false)
+        val appContext = context.applicationContext
+
+        worker.execute {
+            try {
+                if (stopRequested.get() || generating.get()) return@execute
+                val settings = AppSettings(appContext)
+                val modelName = loadedFile?.name.orEmpty()
+                if (modelName.isEmpty()) return@execute
+                val system = (systemPromptOverride ?: settings.systemPrompt).trim()
+                val prompt = PromptTemplates.build(
+                    modelName = modelName,
+                    systemPrompt = system,
+                    history = history,
+                    userText = "",
+                    reasoningThinking = settings.reasoningThinking,
+                    includeTools = includeTools,
+                    timeContext = timeContext,
+                )
+                // Stop before the empty trailing user turn so the warmed prefix matches the next message.
+                val prefillText = when {
+                    PromptTemplates.isK2Horizon(modelName) ->
+                        prompt.text.substringBeforeLast("<|ifm|im_start|>user
+")
+                    else ->
+                        prompt.text.substringBeforeLast("<|im_start|>user
+")
+                }
+                if (prefillText.isEmpty() || stopRequested.get()) return@execute
+                val kvPrefix = prompt.kvPrefix
+                val kvFile = if (kvPrefix.isEmpty()) "" else kvCacheFile(appContext, settings, kvPrefix)
+                GgufNative.nativePrefill(prefillText, settings.threads, kvFile, kvPrefix)
+            } catch (_: Throwable) {
+                // Best-effort background optimization; ignore errors silently.
+            } finally {
+                prewarming.set(false)
+            }
+        }
     }
 
     fun unload() {
@@ -86,6 +147,7 @@ object GgufEngine {
         onToken: (String) -> Unit,
         onComplete: (fullReply: String, stats: ModelStats?, error: String?) -> Unit,
     ) {
+        cancelPrewarm()
         if (!generating.compareAndSet(false, true)) {
             mainHandler.post { onComplete("", null, "GGUF engine is busy") }
             return

@@ -46,4 +46,11 @@ object GgufNative {
         kvCachePrefix: String,
         callback: TokenCallback,
     ): Boolean
+
+    external fun nativePrefill(
+        prompt: String,
+        nThreads: Int,
+        kvCacheFile: String,
+        kvCachePrefix: String,
+    ): Boolean
 }

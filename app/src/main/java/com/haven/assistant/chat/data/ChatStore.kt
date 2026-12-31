@@ -12,7 +12,7 @@ object ChatStore {
 
     const val SOURCE_MODEL = "model"
     const val SOURCE_RULES = "rules"
-    const val DEFAULT_MODEL_HISTORY_LIMIT = 10
+    const val DEFAULT_MODEL_HISTORY_LIMIT = 30
 
     private const val TAG = "Haven"
     private const val SESSIONS_FILE = "chat_sessions.json"

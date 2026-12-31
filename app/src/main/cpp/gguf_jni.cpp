@@ -649,4 +649,163 @@ Java_com_haven_assistant_ai_llm_GgufNative_nativeGenerateStream(
     return JNI_TRUE;
 }
 
+
+JNIEXPORT jboolean JNICALL
+Java_com_haven_assistant_ai_llm_GgufNative_nativePrefill(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring j_prompt,
+    jint n_threads,
+    jstring j_kv_cache_file,
+    jstring j_kv_cache_prefix
+) {
+    if (!g_model || !g_ctx || !g_vocab || !g_supports_kv_reuse) {
+        return JNI_FALSE;
+    }
+
+    g_stop_flag.store(false);
+    const int active_threads = (n_threads > 0) ? n_threads : g_n_threads;
+    llama_set_n_threads(g_ctx, active_threads, active_threads);
+
+    const std::string prompt = from_jstring(env, j_prompt);
+    if (prompt.empty()) {
+        return JNI_FALSE;
+    }
+    const std::string kv_cache_file = from_jstring(env, j_kv_cache_file);
+    const std::string kv_cache_prefix = from_jstring(env, j_kv_cache_prefix);
+
+    int n_est = -llama_tokenize(g_vocab, prompt.c_str(), static_cast<int>(prompt.size()),
+                                nullptr, 0, true, true);
+    if (n_est <= 0) {
+        return JNI_FALSE;
+    }
+    std::vector<llama_token> prompt_tokens(static_cast<size_t>(n_est));
+    int n_prompt = llama_tokenize(g_vocab, prompt.c_str(), static_cast<int>(prompt.size()),
+                                  prompt_tokens.data(), static_cast<int>(prompt_tokens.size()),
+                                  true, true);
+    if (n_prompt <= 0) {
+        return JNI_FALSE;
+    }
+    prompt_tokens.resize(static_cast<size_t>(n_prompt));
+
+    // Leave headroom for the next user message and reply.
+    const int n_max_prompt = std::max(64, g_n_ctx - 512);
+    if (n_prompt > n_max_prompt) {
+        prompt_tokens.resize(static_cast<size_t>(n_max_prompt));
+        n_prompt = n_max_prompt;
+    }
+
+    int n_sys_prefix = 0;
+    if (!kv_cache_file.empty() &&
+        !kv_cache_prefix.empty() &&
+        prompt.rfind(kv_cache_prefix, 0) == 0) {
+        int s_est = -llama_tokenize(g_vocab, kv_cache_prefix.c_str(),
+                                    static_cast<int>(kv_cache_prefix.size()),
+                                    nullptr, 0, true, true);
+        if (s_est > 0 && s_est <= n_prompt) {
+            std::vector<llama_token> sys_tokens(static_cast<size_t>(s_est));
+            int n_sys = llama_tokenize(g_vocab, kv_cache_prefix.c_str(),
+                                       static_cast<int>(kv_cache_prefix.size()),
+                                       sys_tokens.data(), static_cast<int>(sys_tokens.size()),
+                                       true, true);
+            if (n_sys > 0 && n_sys <= n_prompt) {
+                bool match = true;
+                for (int i = 0; i < n_sys; ++i) {
+                    if (sys_tokens[static_cast<size_t>(i)] != prompt_tokens[static_cast<size_t>(i)]) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    n_sys_prefix = n_sys;
+                }
+            }
+        }
+    }
+
+    llama_memory_t mem = llama_get_memory(g_ctx);
+    int n_keep = 0;
+
+    if (!g_last_tokens.empty()) {
+        int max_common = std::min(static_cast<int>(g_last_tokens.size()), n_prompt);
+        int common = 0;
+        while (common < max_common &&
+               g_last_tokens[static_cast<size_t>(common)] == prompt_tokens[static_cast<size_t>(common)]) {
+            common++;
+        }
+        if (common == n_prompt && n_prompt == static_cast<int>(g_last_tokens.size())) {
+            LOGI("KV prewarm skipped: %d tokens already warm", n_prompt);
+            return JNI_TRUE;
+        }
+        if (common > 0 && llama_memory_seq_rm(mem, 0, common, -1)) {
+            n_keep = common;
+        } else {
+            llama_memory_clear(mem, true);
+            g_last_tokens.clear();
+        }
+    }
+
+    if (n_keep < n_sys_prefix && file_exists(kv_cache_file)) {
+        std::vector<llama_token> loaded_tokens(static_cast<size_t>(n_sys_prefix));
+        size_t loaded_count = 0;
+        llama_memory_clear(mem, true);
+        size_t read_bytes = llama_state_seq_load_file(
+            g_ctx,
+            kv_cache_file.c_str(),
+            0,
+            loaded_tokens.data(),
+            loaded_tokens.size(),
+            &loaded_count
+        );
+        bool prefix_ok = (read_bytes > 0 && loaded_count == static_cast<size_t>(n_sys_prefix));
+        if (prefix_ok) {
+            for (int i = 0; i < n_sys_prefix; ++i) {
+                if (loaded_tokens[static_cast<size_t>(i)] != prompt_tokens[static_cast<size_t>(i)]) {
+                    prefix_ok = false;
+                    break;
+                }
+            }
+        }
+        if (prefix_ok) {
+            n_keep = n_sys_prefix;
+        } else {
+            llama_memory_clear(mem, true);
+            n_keep = 0;
+        }
+    }
+
+    if (n_keep == 0) {
+        llama_memory_clear(mem, true);
+        g_last_tokens.clear();
+    }
+
+    const int chunk_size = 512;
+    bool decode_ok = true;
+    if (n_keep < n_sys_prefix && !kv_cache_file.empty()) {
+        decode_ok = decode_range(g_ctx, prompt_tokens, n_keep, n_sys_prefix, chunk_size);
+        if (decode_ok && !g_stop_flag.load()) {
+            llama_state_seq_save_file(
+                g_ctx,
+                kv_cache_file.c_str(),
+                0,
+                prompt_tokens.data(),
+                static_cast<size_t>(n_sys_prefix)
+            );
+            decode_ok = decode_range(g_ctx, prompt_tokens, n_sys_prefix, n_prompt, chunk_size);
+        }
+    } else {
+        decode_ok = decode_range(g_ctx, prompt_tokens, n_keep, n_prompt, chunk_size);
+    }
+
+    if (!decode_ok || g_stop_flag.load()) {
+        g_last_tokens.clear();
+        llama_memory_clear(mem, true);
+        return JNI_FALSE;
+    }
+
+    g_last_tokens = prompt_tokens;
+    LOGI("KV prewarm done: %d tokens (reused %d)", n_prompt, n_keep);
+    return JNI_TRUE;
+}
+
 } // extern "C"
