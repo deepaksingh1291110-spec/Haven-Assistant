@@ -319,13 +319,7 @@ object ToolEngine {
             "get_sms" -> done(command, PersonalDataTools.getRecentSms(context, number("limit") ?: 5))
             "get_calendar" ->
                 done(command, PersonalDataTools.getUpcomingEvents(context, number("limit") ?: 5))
-            "add_calendar_event" -> {
-                val title = target.ifBlank { params["title"].orEmpty() }
-                val start = params["start_millis"]?.toLongOrNull()
-                    ?: (System.currentTimeMillis() + 3_600_000L)
-                val end = params["end_millis"]?.toLongOrNull() ?: (start + 3_600_000L)
-                done(command, PersonalDataTools.addCalendarEvent(context, title, start, end))
-            }
+            "add_calendar_event" -> addEvent(context, command)
 
             "get_messages" -> {
                 val listener = ComponentName(context, HavenNotificationListener::class.java)
@@ -480,6 +474,23 @@ object ToolEngine {
             answer += "\n\nNote: notifications are off for Haven, so the reminder cannot show."
         }
         return done(command, true to answer)
+    }
+
+    /** The model gives a date and clock time, and the app works out the milliseconds. */
+    private fun addEvent(context: Context, command: Command): ToolResult {
+        val title = command.target.ifBlank { command.params["title"].orEmpty() }.trim()
+        if (title.isEmpty()) return done(command, false to "What is the event called?")
+        // Never guess a time.
+        val hour = command.params["hour"]?.trim()?.toIntOrNull()
+            ?: return done(command, false to "What time is the event?")
+        val date = command.params["date"].orEmpty().trim()
+        val tomorrow = command.params["tomorrow"] == "true"
+        val now = System.currentTimeMillis()
+        val picked = newStart(now, date, tomorrow, hour, command.params["minute"])
+            ?: return done(command, false to "I could not understand that date or time.")
+        val start = picked - picked % 60_000L
+        if (start < now) return done(command, false to "That time has already passed. Which day?")
+        return done(command, PersonalDataTools.addCalendarEvent(context, title, start))
     }
 
     private fun listTasks(context: Context, command: Command): ToolResult {
