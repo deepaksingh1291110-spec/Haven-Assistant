@@ -56,12 +56,17 @@ class ChatItem(val isUser: Boolean, text: String = "", thinking: String = "") {
 }
 
 /** Which saved chat a message belongs to, even after the user opens another one. */
-internal class Conversation(val isAssistant: Boolean, var sessionId: String?) {
+internal class Conversation(
+    val isAssistant: Boolean,
+    var sessionId: String?,
+    val isAutoReply: Boolean = false,
+) {
     var erased = false
 
     fun isSameAs(other: Conversation): Boolean =
         this === other ||
             (isAssistant && other.isAssistant) ||
+            (isAutoReply && other.isAutoReply) ||
             (sessionId != null && sessionId == other.sessionId)
 }
 
@@ -104,6 +109,7 @@ class ChatController(context: Context) {
     var notice by mutableStateOf<String?>(null)
 
     val currentSessionId: String? get() = current.sessionId
+    val isAutoReplyOpen: Boolean get() = current.isAutoReply
 
     init {
         openAssistant()
@@ -116,6 +122,14 @@ class ChatController(context: Context) {
         current = Conversation(isAssistant = true, sessionId = null)
         show(ChatStore.getAssistantHistory(app).map { it.role to it.text })
         if (items.isEmpty()) showWelcome()
+    }
+
+    fun openAutoReply() {
+        current = Conversation(isAssistant = false, sessionId = null, isAutoReply = true)
+        show(ChatStore.getAutoReplyHistory(app).map { it.role to it.text })
+        if (items.isEmpty()) {
+            items.add(ChatItem(isUser = false, text = "No auto-reply history yet."))
+        }
     }
 
     fun openSession(sessionId: String) {
@@ -133,10 +147,17 @@ class ChatController(context: Context) {
         sessions = ChatStore.listSessions(app)
     }
 
+    fun deleteSession(sessionId: String) {
+        if (!ChatStore.deleteSession(app, sessionId)) return
+        running?.let { if (it.sessionId == sessionId) it.erased = true }
+        if (current.sessionId == sessionId) newChat()
+        refreshSessions()
+    }
+
     fun clearAllSessions() {
         ChatStore.clearSessions(app)
-        running?.let { if (!it.isAssistant) it.erased = true }
-        if (!current.isAssistant) newChat()
+        running?.let { if (!it.isAssistant && !it.isAutoReply) it.erased = true }
+        if (!current.isAssistant && !current.isAutoReply) newChat()
         refreshSessions()
     }
 
@@ -575,6 +596,10 @@ class ChatController(context: Context) {
             ChatStore.appendAssistantHistory(app, role, text, source, modelText)
             return
         }
+        if (chat.isAutoReply) {
+            ChatStore.appendAutoReplyHistory(app, role, text, source, modelText)
+            return
+        }
         val id = ChatStore.appendToSession(app, chat.sessionId, role, text, source, modelText)
         chat.sessionId = id.ifEmpty { null }
         refreshSessions()
@@ -595,6 +620,10 @@ class ChatController(context: Context) {
             ChatStore.clearAssistantHistory(app)
             current = Conversation(isAssistant = true, sessionId = null)
             items.add(ChatItem(isUser = false, text = "Haven Assistant's history has been cleared."))
+        } else if (current.isAutoReply) {
+            ChatStore.clearAutoReplyHistory(app)
+            current = Conversation(isAssistant = false, sessionId = null, isAutoReply = true)
+            items.add(ChatItem(isUser = false, text = "Auto-reply history has been cleared."))
         } else {
             current.sessionId?.let { ChatStore.deleteSession(app, it) }
             newChat()
@@ -606,7 +635,11 @@ class ChatController(context: Context) {
 
     private fun reload() {
         val id = current.sessionId
-        if (current.isAssistant) openAssistant() else if (id != null) openSession(id)
+        when {
+            current.isAssistant -> openAssistant()
+            current.isAutoReply -> openAutoReply()
+            id != null -> openSession(id)
+        }
     }
 
     private fun show(messages: List<Pair<String, String>>) {

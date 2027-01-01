@@ -85,10 +85,13 @@ object AutoReplyFilter {
     )
 
     private val sharedNotice = Regex(
-        """^(sent|shared) (you )?(a |an )?(reel|post|story|clip|attachment)( (by|from) .{1,80})?[.!]?$""",
+        """(?m)^[^\p{L}\p{N}]*(?:.{1,40}\s+)?(sent|shared|forwarded)\s+(?:you\s+)?(?:(?:a|an|\d+|some|few)\s+)?(reels?|posts?|stories|story|clips?|videos?|attachments?)(?:\s+(?:with you|to you|by\s+.{1,80}|from\s+.{1,80}))?(?:\s*[:•\-].*)?[.!]?$""",
+    )
+    private val sharedNoticeNoVerb = Regex(
+        """(?m)^[^\p{L}\p{N}]*(?:reels?|posts?|story|stories|clips?)\s+(?:by|from)\s+@?[\w.]{1,60}(?:\s*[:•\-].*)?[.!]?$""",
     )
     private val sharedLink = Regex(
-        """^https?://(www\.)?(instagram\.com/(reels?|p|stories|share)/|youtube\.com/shorts/)\S*$""",
+        """https?://(?:www\.|m\.)?(?:instagram\.com/(?:reels?|p|stories|share)/|instagr\.am/(?:reels?|p)/|youtube\.com/shorts/)\S+""",
     )
 
     /** A forwarded reel or post. These get no reply at all. */
@@ -96,7 +99,9 @@ object AutoReplyFilter {
         val message = text.trim().lowercase(Locale.ROOT)
         // Some apps put the sender's name in front of the notice.
         val notice = message.removePrefix(sender.trim().lowercase(Locale.ROOT)).trimStart(' ', ':')
-        return sharedNotice.matches(notice) || sharedLink.matches(message)
+        return sharedNotice.containsMatchIn(notice) ||
+            sharedNoticeNoVerb.containsMatchIn(notice) ||
+            sharedLink.containsMatchIn(message)
     }
 
     fun fixedReply(text: String): Fixed? {

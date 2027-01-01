@@ -150,9 +150,16 @@ private fun ChatScreen(controller: ChatController) {
                     controller.openAssistant()
                     closeDrawer()
                 },
+                onOpenAutoReply = {
+                    controller.openAutoReply()
+                    closeDrawer()
+                },
                 onSelectSession = {
                     controller.openSession(it)
                     closeDrawer()
+                },
+                onDeleteSession = {
+                    controller.deleteSession(it)
                 },
                 onOpenSettings = { open(SettingsActivity::class.java) },
                 onOpenTasks = { open(TasksActivity::class.java) },

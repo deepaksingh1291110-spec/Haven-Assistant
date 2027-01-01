@@ -19,8 +19,8 @@ class HavenNotificationListener : NotificationListenerService() {
     override fun onCreate() {
         super.onCreate()
         AutoReplyManager.onExchange = { context, incoming, outcome ->
-            ChatStore.appendAssistantHistory(context, "user", incoming)
-            ChatStore.appendAssistantHistory(context, "assistant", outcome)
+            ChatStore.appendAutoReplyHistory(context, "user", incoming)
+            ChatStore.appendAutoReplyHistory(context, "assistant", outcome)
         }
     }
 

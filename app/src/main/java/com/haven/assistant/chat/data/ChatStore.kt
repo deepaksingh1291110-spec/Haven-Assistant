@@ -7,7 +7,7 @@ import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 
-/** Saves chat threads and the assistant history as JSON, only on the phone. */
+/** Saves chat threads, assistant history, and auto-reply history as JSON, only on the phone. */
 object ChatStore {
 
     const val SOURCE_MODEL = "model"
@@ -17,11 +17,13 @@ object ChatStore {
     private const val TAG = "Haven"
     private const val SESSIONS_FILE = "chat_sessions.json"
     private const val HISTORY_FILE = "assistant_history.json"
+    private const val AUTO_REPLY_FILE = "auto_reply_history.json"
     private const val BROKEN = ".broken"
     private const val NEW_CHAT = "New chat"
     private const val STOPPED = "(stopped)"
     private const val TITLE_MAX_LEN = 40
     private const val MAX_ASSISTANT_HISTORY = 200
+    private const val MAX_AUTO_REPLY_HISTORY = 200
 
     @Synchronized
     fun listSessions(context: Context): List<ChatSession> =
@@ -73,6 +75,9 @@ object ChatStore {
     fun clearAssistantHistory(context: Context) = deleteWithCopies(context, HISTORY_FILE)
 
     @Synchronized
+    fun clearAutoReplyHistory(context: Context) = deleteWithCopies(context, AUTO_REPLY_FILE)
+
+    @Synchronized
     fun getAssistantHistory(context: Context): List<StoredMessage> =
         loadHistory(context).orEmpty()
 
@@ -88,6 +93,24 @@ object ChatStore {
         val history = loadHistory(context) ?: return
         val array = toArray((history + message).takeLast(MAX_ASSISTANT_HISTORY))
         write(context, HISTORY_FILE, array)
+    }
+
+    @Synchronized
+    fun getAutoReplyHistory(context: Context): List<StoredMessage> =
+        loadAutoReplyHistory(context).orEmpty()
+
+    @Synchronized
+    fun appendAutoReplyHistory(
+        context: Context,
+        role: String,
+        text: String,
+        source: String = SOURCE_RULES,
+        modelText: String? = null,
+    ) {
+        val message = newMessage(role, text, source, modelText) ?: return
+        val history = loadAutoReplyHistory(context) ?: return
+        val array = toArray((history + message).takeLast(MAX_AUTO_REPLY_HISTORY))
+        write(context, AUTO_REPLY_FILE, array)
     }
 
     /** The latest model turns as (role, text). Rule-based messages are never included. */
@@ -148,6 +171,9 @@ object ChatStore {
 
     private fun loadHistory(context: Context): List<StoredMessage>? =
         load(context, HISTORY_FILE) { o, _ -> toMessage(o) }
+
+    private fun loadAutoReplyHistory(context: Context): List<StoredMessage>? =
+        load(context, AUTO_REPLY_FILE) { o, _ -> toMessage(o) }
 
     /**
      * Reads a list, skipping damaged entries after copying the file aside.

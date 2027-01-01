@@ -20,6 +20,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -57,7 +59,9 @@ fun SideMenuDrawer(
     onClose: () -> Unit,
     onNewChat: () -> Unit,
     onOpenAssistant: () -> Unit,
+    onOpenAutoReply: () -> Unit,
     onSelectSession: (String) -> Unit,
+    onDeleteSession: (String) -> Unit,
     onOpenSettings: () -> Unit,
     onOpenTasks: () -> Unit,
     onOpenModels: () -> Unit,
@@ -85,12 +89,16 @@ fun SideMenuDrawer(
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             item { AssistantRow(shimmerActive, onOpenAssistant) }
+            item { AutoReplyRow(onOpenAutoReply) }
             if (shown.isNotEmpty()) {
                 item { SectionTitle("Recent") }
                 items(shown, key = { it.id }) { session ->
-                    SessionRow(session.title, session.id == activeSessionId) {
-                        onSelectSession(session.id)
-                    }
+                    SessionRow(
+                        title = session.title,
+                        selected = session.id == activeSessionId,
+                        onClick = { onSelectSession(session.id) },
+                        onDelete = { onDeleteSession(session.id) },
+                    )
                 }
             }
             item { HardwareCard() }
@@ -114,7 +122,7 @@ fun SideMenuDrawer(
         AlertDialog(
             onDismissRequest = { confirmClear = false },
             title = { Text("Delete all saved chats?") },
-            text = { Text("This cannot be undone. Haven Assistant's history is kept.") },
+            text = { Text("This cannot be undone. Haven Assistant's and Auto reply history are kept.") },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -212,26 +220,80 @@ private fun AssistantRow(shimmerActive: Boolean, onClick: () -> Unit) {
     }
 }
 
+/** The permanent entry for auto-reply history. */
 @Composable
-private fun SessionRow(title: String, selected: Boolean, onClick: () -> Unit) {
+private fun AutoReplyRow(onClick: () -> Unit) {
+    val shape = RoundedCornerShape(14.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(HavenColors.WarningFill)
+            .border(1.dp, HavenColors.WarningBorder, shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Dot(HavenColors.Danger)
+        Text(
+            "Auto reply history",
+            modifier = Modifier.weight(1f),
+            color = HavenColors.WarningText,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Medium,
+        )
+    }
+}
+
+@Composable
+private fun SessionRow(
+    title: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    var menuOpen by remember { mutableStateOf(false) }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .background(if (selected) HavenColors.Card else Color.Transparent)
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 12.dp),
+            .padding(start = 12.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Dot(if (selected) HavenColors.Green else HavenColors.UserBubble)
         Text(
             title,
+            modifier = Modifier.weight(1f),
             color = HavenColors.Title,
             fontSize = 15.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+        Box {
+            HavenIconButton(
+                glyph = HavenGlyph.MoreVertical,
+                description = "Chat options",
+                onClick = { menuOpen = true },
+                tint = HavenColors.Soft,
+            )
+            DropdownMenu(
+                expanded = menuOpen,
+                onDismissRequest = { menuOpen = false },
+                containerColor = HavenColors.Card,
+            ) {
+                DropdownMenuItem(
+                    text = { Text("Delete chat", color = HavenColors.Danger) },
+                    onClick = {
+                        menuOpen = false
+                        onDelete()
+                    },
+                )
+            }
+        }
     }
 }
 
